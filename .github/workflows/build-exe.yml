@@ -2,8 +2,8 @@ name: Build Windows EXE
 
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
+  release:
+    types: [published]
 
 permissions:
   contents: write
@@ -37,11 +37,7 @@ jobs:
           path: DocumentImageCompressor_portable.zip
 
       - name: Lampirkan ke Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: DocumentImageCompressor_portable.zip
-          generate_release_notes: true
-          body: |
-            **Cara pakai (tanpa Python):** unduh `DocumentImageCompressor_portable.zip` di bagian Assets di bawah, ekstrak, lalu jalankan `DocumentImageCompressor.exe`.
-            Jika Windows menampilkan peringatan SmartScreen: *More info* -> *Run anyway*.
