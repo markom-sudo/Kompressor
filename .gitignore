@@ -1,0 +1,9 @@
+# hasil build & cache -- jangan dimasukkan ke repo
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+# file uji / hasil kompresi
+*_compressed.*
+*_edited.pdf
