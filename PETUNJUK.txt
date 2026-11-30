@@ -1,0 +1,43 @@
+DOCUMENT IMAGE COMPRESSOR v8.3  (UI minimalis ala Pinterest)
+
+Satu jendela, dua halaman (tombol pill di atas): [Kompres] dan [Editor PDF].
+Seret & lepas file ke jendela:
+ - Kompres : file XLSX/XLSM/DOCX/PPTX/ODF/PDF, beberapa file sekaligus, atau satu folder.
+ - Editor  : file PDF dibuka di editor; gambar PNG/JPG disiapkan untuk disisipkan.
+
+A. MEMAKAI APLIKASI JADI (TANPA PYTHON)  <-- untuk pengguna biasa
+Unduh DocumentImageCompressor_portable.zip dari halaman "Releases" di GitHub, ekstrak, jalankan DocumentImageCompressor.exe.
+Jika muncul peringatan SmartScreen: "More info" > "Run anyway".
+
+B. MENJALANKAN DARI KODE (butuh Python 3.10+)
+INSTALL_DEPENDENCIES.bat (sekali) lalu RUN_APP.bat.
+
+C. MEMBUAT EXE / RILIS BARU
+Cara 1 (di PC yang ada Python): jalankan BUILD_EXE.bat -> dist\DocumentImageCompressor_portable.zip
+Cara 2 (tanpa Python, lewat GitHub): upload isi folder ini ke repo (folder .github harus ikut), lalu
+  - Uji coba   : tab Actions > "Build Windows EXE" > Run workflow > unduh dari Artifacts.
+  - Rilis resmi: tab Releases > Draft a new release > buat tag baru (mis. v8.3) > Publish.
+                 Zip otomatis terlampir di halaman Release itu.
+
+D. KOMPRES
+Pilih kartu: Ringan | Seimbang | Maksimal | Target (isi ukuran akhir MB; untuk banyak file berlaku per file).
+Angka pada kartu = perkiraan ukuran hasil. Hasil disimpan dengan akhiran _compressed di folder asal;
+ubah lewat "Ubah" (satu file) atau "Ubah folder" (banyak file). Ada tombol Batal, dan konfirmasi sebelum menimpa.
+Jika hasil tidak lebih kecil dari aslinya, file tidak disimpan.
+PDF: gambar dibatasi resolusinya (Ringan 220 dpi, Seimbang 150, Maksimal 110) dan disimpan sebagai JPEG.
+     Yang dikompres: gambar JPEG dan PNG/Flate (transparansi tetap utuh). Dilewati demi keamanan:
+     JPEG CMYK, gambar scan 1-bit, dan gambar bertopeng. PDF berpassword harus dibuka kuncinya dulu.
+Pengaturan terakhir (kartu terpilih, target MB, folder) diingat di file .document_image_compressor.json di folder user.
+
+E. EDITOR PDF
+Dock alat di bawah: Edit teks | Teks | Sorot | Hapus | Gambar/TTD | Coret.
+ - Teks & gambar yang Anda tambahkan bisa DIGESER (seret), DIUBAH UKURANNYA (tarik kotak merah di sudut),
+   diubah teksnya (klik 2x), dihapus (Delete), digeser halus (tombol panah, Shift = 10 poin).
+   Objek ini baru "dibakar" ke PDF saat Simpan atau saat halaman diputar/dipindah/dihapus.
+ - Font default Arial (dibaca dari Windows). Teks serif/monospace yang diedit memakai padanan terdekat.
+ - Cari teks: Ctrl+F (Enter/F3 = berikutnya, Shift+Enter/Shift+F3 = sebelumnya, Esc = tutup).
+ - Menu "Halaman": cari teks, putar, geser, tambah halaman kosong, gabung PDF, EKSTRAK / PISAH HALAMAN, hapus halaman.
+   Ekstrak: rentang seperti 1-3, 5, 8- atau "semua"; hasil: satu file / satu file per halaman / bagi tiap N halaman;
+   opsi menghapus halaman dari dokumen setelah diekstrak.
+ - Undo Ctrl+Z, Simpan Ctrl+S, zoom tombol -/+ atau Ctrl+scroll, PageUp/PageDown pindah halaman.
+Batasan: PDF hasil scan tidak punya teks (tidak bisa dicari/diedit; pakai Hapus lalu Teks); tidak ada OCR.
