@@ -7,7 +7,7 @@ from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, colorchooser
 import customtkinter as ctk
 import theme as T
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageOps, ImageDraw
 try:
     import pymupdf as fitz
 except ImportError:
@@ -175,6 +175,39 @@ def burn_objs(doc, objs):
                 page.insert_image(r, filename=o['path'], keep_proportion=False, rotate=page.rotation)
 
 
+def fmt_size(n):
+    x = float(n)
+    for u in ('B', 'KB', 'MB', 'GB'):
+        if x < 1024 or u == 'GB': return f'{x:.2f} {u}'
+        x /= 1024
+
+
+def natural_key(path):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', Path(path).name)]
+
+
+def unique_path(folder, stem, ext):
+    p = Path(folder) / f'{stem}{ext}'; k = 2
+    while p.exists(): p = Path(folder) / f'{stem} ({k}){ext}'; k += 1
+    return p
+
+
+def combine_pdfs(paths, dst):
+    """Gabungkan PDF (urut sesuai daftar) ke dst. Kembalikan (jumlah halaman, [(file, alasan) yang dilewati])."""
+    out = fitz.open(); skipped = []
+    try:
+        for p in paths:
+            try:
+                d = fitz.open(stream=Path(p).read_bytes(), filetype='pdf')
+                if d.needs_pass: d.close(); skipped.append((p, 'terkunci password')); continue
+                out.insert_pdf(d); d.close()
+            except Exception as e: skipped.append((p, str(e)))
+        if out.page_count == 0: raise ValueError('Tidak ada halaman yang bisa digabung.')
+        pages = out.page_count; out.save(str(dst), garbage=3, deflate=True)
+    finally: out.close()
+    return pages, skipped
+
+
 def open_pdf_file(path, parent):
     """Buka PDF dari memori (file tidak terkunci), tanya password bila perlu. None bila gagal (pesan error sudah ditampilkan)."""
     try:
@@ -187,9 +220,32 @@ def open_pdf_file(path, parent):
     except Exception as e: messagebox.showerror('Gagal membuka PDF', str(e), parent=parent); return None
 
 
+def ask_choice(parent, title, message, choices, big=None, sub=None):
+    """Dialog pilihan ramah. choices = [(label, nilai, 'primary'|'soft'|'dark')]; mengembalikan nilai pilihan, atau None bila ditutup / Esc."""
+    dlg = ctk.CTkToplevel(parent); dlg.title(title); dlg.configure(fg_color=T.BG); dlg.resizable(False, False); dlg.transient(parent.winfo_toplevel()); T.set_icon(dlg)
+    ctk.CTkLabel(dlg, text=title, font=T.font(18, 'bold'), text_color=T.INK).pack(anchor='w', padx=28, pady=(24, 0))
+    if big:
+        ctk.CTkLabel(dlg, text=big, font=T.font(36, 'bold'), text_color=T.RED).pack(anchor='w', padx=28, pady=(10, 0))
+        if sub: ctk.CTkLabel(dlg, text=sub, font=T.font(12), text_color=T.MUTED).pack(anchor='w', padx=28)
+    ctk.CTkLabel(dlg, text=message, font=T.font(14), text_color=T.INK, wraplength=420, justify='left', anchor='w').pack(anchor='w', padx=28, pady=(12, 0))
+    row = ctk.CTkFrame(dlg, fg_color='transparent'); row.pack(fill='x', padx=28, pady=(22, 24)); res = {'v': None}
+    def pick(v): res['v'] = v; dlg.destroy()
+    for label, value, kind in reversed(choices): T.pill(row, label, lambda v=value: pick(v), kind, height=44, width=max(110, len(label) * 11 + 44), size=13).pack(side='right', padx=(8, 0))
+    dlg.bind('<Escape>', lambda e: dlg.destroy())
+    dlg.update_idletasks(); w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight(); top = parent.winfo_toplevel()
+    dlg.geometry(f'+{top.winfo_rootx() + max(0, (top.winfo_width() - w) // 2)}+{top.winfo_rooty() + max(0, (top.winfo_height() - h) // 3)}')
+    dlg.after(80, lambda: (dlg.grab_set(), dlg.focus_set())); parent.wait_window(dlg); return res['v']
+
+
 # ───────────── Dialog susun halaman (seret untuk memindah, gaya Adobe) ─────────────
 CELL_W, CELL_H, THUMB_W, THUMB_H, GRID_PAD = 148, 218, 116, 156, 16
+IW, IH, CY_OFF = CELL_W - 8, CELL_H - 8, 10 + THUMB_H / 2     # lebar/tinggi kartu, jarak pusat miniatur dari sisi atas sel
 COL_CUR, COL_EXT, COL_BLANK = '#BDBDBD', T.RED, '#2F6FEB'
+
+
+def ease_cubic(s): return 1 - (1 - s) ** 3
+def ease_spring(s): return 1 - math.exp(-7 * s) * math.cos(10 * s)   # meluncur lalu "membal" sedikit (kesan cair)
+def ease_smooth(s): return s * s * (3 - 2 * s)
 
 
 def move_block(n, moving, slot):
@@ -199,63 +255,258 @@ def move_block(n, moving, slot):
     return rest[:s] + mv + rest[s:]
 
 
-class PageArranger(ctk.CTkToplevel):
-    """Grid miniatur halaman. Item: {'k': 'cur'|'ext'|'blank', 'i': indeks halaman, 'd': id PDF sumber (ext), 'del': ditandai hapus}.
-    run() -> daftar item hasil akhir (tanpa yang dihapus), atau None bila dibatalkan."""
+class PagePreview(tk.Canvas):
+    """Mode perbesar halaman (menutupi dialog). Semua gerakan dihaluskan per-frame:
+    roda mouse = zoom ke arah kursor · seret = geser · dobel-klik = 1× / 2.5× · ← → = halaman lain · + − 0 = zoom keyboard · Esc / Spasi / klik kanan = keluar."""
+    BG, TOP, BOT, MAXZ = '#161616', 56, 52, 8.0
 
-    def __init__(self, parent, doc, title, intro, ref_rect, items, sources, names):
+    def __init__(self, master, render, count, title, start, on_close):
+        super().__init__(master, bg=self.BG, highlightthickness=0)
+        self.render, self.count, self.title_fn, self.on_close = render, count, title, on_close
+        self.n = start; self.lo = self.hi = None; self.z = 0.9; self.tz = 1.0; self.cx = self.cy = self.tcx = self.tcy = 0.0
+        self.alpha = 0.0; self.talpha = 1.0; self.closing = False; self.photo = None; self._aid = self._hid = self._rid = self._qid = None
+        self._last = time.perf_counter(); self._press = None; self._moved = False; self._size = (0, 0); self._bg = None
+        self.img = self.create_image(0, 0, anchor='nw')
+        self.bar_t = self.create_rectangle(0, 0, 1, 1, fill=self.BG, outline=''); self.bar_b = self.create_rectangle(0, 0, 1, 1, fill=self.BG, outline='')
+        self.t_title = self.create_text(0, 0, fill='#FFFFFF', font=T.font(14, 'bold')); self.t_hint = self.create_text(0, 0, fill='#9A9A9A', font=T.font(11))
+        self.t_zoom = self.create_text(0, 0, fill='#FFFFFF', font=T.font(12, 'bold'), anchor='e')
+        self.bind('<ButtonPress-1>', self.on_press); self.bind('<B1-Motion>', self.on_drag); self.bind('<ButtonRelease-1>', self.on_release); self.bind('<Double-Button-1>', self.on_double)
+        self.bind('<Button-3>', lambda e: self.close()); self.bind('<MouseWheel>', self.on_wheel)
+        self.bind('<Button-4>', lambda e: self.on_wheel(e, 120)); self.bind('<Button-5>', lambda e: self.on_wheel(e, -120)); self.bind('<Configure>', self.on_cfg)
+        for k in ('<Escape>', '<space>', '<Return>'): self.bind(k, lambda e: (self.close(), 'break')[1])
+        self.bind('<Left>', lambda e: self.go(self.n - 1)); self.bind('<Right>', lambda e: self.go(self.n + 1)); self.bind('<Prior>', lambda e: self.go(self.n - 1)); self.bind('<Next>', lambda e: self.go(self.n + 1))
+        for k in ('<plus>', '<equal>', '<KP_Add>'): self.bind(k, lambda e: self.zoom_at(1.3))
+        for k in ('<minus>', '<KP_Subtract>'): self.bind(k, lambda e: self.zoom_at(1 / 1.3))
+        self.bind('<Key-0>', lambda e: self.zoom_to(1.0))
+
+    def open(self):
+        self.place(x=0, y=0, relwidth=1, relheight=1); self.update_idletasks(); self.focus_set(); self.load(self.n, fresh=True); self.kick()
+
+    # ── muat gambar ──
+    def area(self):
+        cw, ch = max(200, self.winfo_width()), max(200, self.winfo_height()); return cw, ch, ch - self.TOP - self.BOT
+
+    def load(self, n, fresh=False, keep=None):
+        cw, ch, vh = self.area(); self.n = n; self.lo = self.render(n, cw - 80, vh - 20); self.hi = None; self._size = (cw, ch)
+        if keep: self.cx, self.cy, self.tcx, self.tcy = keep[0] * self.lo.width, keep[1] * self.lo.height, keep[2] * self.lo.width, keep[3] * self.lo.height
+        else: self.cx = self.tcx = self.lo.width / 2; self.cy = self.tcy = self.lo.height / 2
+        if fresh: self.z, self.tz, self.alpha = 0.9, 1.0, 0.0
+        elif not keep: self.z, self.tz = 1.0, 1.0; self.alpha = 0.4
+        self.talpha = 1.0; self.clamp_target(); self.hud()
+        if self._hid: self.after_cancel(self._hid)
+        self._hid = self.after(90, self.load_hi)
+
+    def load_hi(self):
+        """Versi resolusi tinggi (muncul sesaat setelah versi cepat) supaya zoom tetap tajam."""
+        self._hid = None
+        if self.closing or not self.winfo_exists() or not self.lo: return
+        cw, ch, vh = self.area(); k = min(4.0, 4200 / max(self.lo.size))
+        if k <= 1.15: return
+        n = self.n
+        try: hi = self.render(n, (cw - 80) * k, (vh - 20) * k)
+        except Exception: return
+        if n == self.n and not self.closing: self.hi = hi; self.kick()
+
+    def on_cfg(self, e):
+        if (e.width, e.height) == self._size or not self.lo: return
+        if self._rid: self.after_cancel(self._rid)
+        self._rid = self.after(120, self._resized)
+
+    def _resized(self):
+        self._rid = None
+        if not self.winfo_exists() or self.closing: return
+        keep = (self.cx / self.lo.width, self.cy / self.lo.height, self.tcx / self.lo.width, self.tcy / self.lo.height); self.load(self.n, keep=keep); self.kick()
+
+    def hud(self):
+        cw, ch, vh = self.area()
+        self.coords(self.bar_t, 0, 0, cw, self.TOP); self.coords(self.bar_b, 0, ch - self.BOT, cw, ch)
+        self.coords(self.t_title, cw / 2, self.TOP / 2); self.coords(self.t_hint, cw / 2, ch - self.BOT / 2); self.coords(self.t_zoom, cw - 22, self.TOP / 2)
+        self.itemconfig(self.t_title, text=self.title_fn(self.n))
+        self.itemconfig(self.t_hint, text='scroll = zoom   ·   seret = geser   ·   dobel-klik = 1× / 2.5×   ·   ← → halaman lain   ·   Esc = keluar')
+        for it in (self.bar_t, self.bar_b, self.t_title, self.t_hint, self.t_zoom): self.tag_raise(it)
+
+    # ── gerak ──
+    def clamp_target(self):
+        if not self.lo: return
+        cw, ch, vh = self.area(); z = self.tz; lw, lh = self.lo.size
+        self.tcx = lw / 2 if lw * z <= cw else T.clamp(self.tcx, cw / (2 * z), lw - cw / (2 * z))
+        self.tcy = lh / 2 if lh * z <= vh else T.clamp(self.tcy, vh / (2 * z), lh - vh / (2 * z))
+
+    def zoom_at(self, f, mx=None, my=None):
+        if self.closing or not self.lo: return
+        cw, ch, vh = self.area(); mx = cw / 2 if mx is None else mx; cy0 = self.TOP + vh / 2; my = cy0 if my is None else my
+        ntz = T.clamp(self.tz * f, 1.0, self.MAXZ)
+        if abs(ntz - self.tz) < 1e-6: return
+        wx = self.tcx + (mx - cw / 2) / self.tz; wy = self.tcy + (my - cy0) / self.tz   # titik halaman di bawah kursor tetap di bawah kursor
+        self.tz = ntz; self.tcx = wx - (mx - cw / 2) / ntz; self.tcy = wy - (my - cy0) / ntz; self.clamp_target(); self.kick()
+
+    def zoom_to(self, z, mx=None, my=None): self.zoom_at(z / self.tz, mx, my)
+
+    def on_wheel(self, e, delta=None):
+        d = e.delta if delta is None else delta
+        if d: self.zoom_at(1.22 ** (d / 120.0), e.x, e.y)
+
+    def on_press(self, e): self._press = (e.x, e.y); self._moved = False
+
+    def on_drag(self, e):
+        if not self._press or self.tz <= 1.001: return
+        dx, dy = e.x - self._press[0], e.y - self._press[1]
+        if abs(dx) + abs(dy) < 3 and not self._moved: return
+        self._moved = True; self._press = (e.x, e.y); self.tcx -= dx / self.tz; self.tcy -= dy / self.tz; self.clamp_target(); self.cx, self.cy = self.tcx, self.tcy; self.kick()
+
+    def on_release(self, e):
+        if self._press and not self._moved and self.tz <= 1.02: self.close()   # klik biasa saat tidak diperbesar = tutup
+        self._press = None
+
+    def on_double(self, e):
+        if self.tz > 1.05: self.zoom_to(1.0)
+        else: self.zoom_to(2.5, e.x, e.y)
+
+    def go(self, n):
+        if 0 <= n < self.count and not self.closing: self.load(n); self.kick()
+
+    def close(self):
+        if self.closing: return
+        self.closing = True; self.talpha = 0.0; self.tz = 0.9; self.tcx, self.tcy = (self.lo.width / 2, self.lo.height / 2) if self.lo else (0, 0)
+        for it in (self.bar_t, self.bar_b, self.t_title, self.t_hint, self.t_zoom): self.itemconfig(it, state='hidden')
+        self.kick()
+
+    # ── animasi per-frame ──
+    def kick(self):
+        if self._aid is None and self.winfo_exists(): self._last = time.perf_counter(); self._aid = self.after(6, self._tick)
+
+    def _tick(self):
+        self._aid = None
+        if not self.winfo_exists(): return
+        now = time.perf_counter(); dt = T.clamp(now - self._last, 0.003, 0.05); self._last = now; f = 1 - math.exp(-dt * 13); fa = 1 - math.exp(-dt * 15)
+        self.z += (self.tz - self.z) * f; self.cx += (self.tcx - self.cx) * f; self.cy += (self.tcy - self.cy) * f; self.alpha += (self.talpha - self.alpha) * fa
+        moving = abs(self.tz - self.z) > 0.002 or abs(self.tcx - self.cx) > 0.15 or abs(self.tcy - self.cy) > 0.15 or abs(self.talpha - self.alpha) > 0.01
+        if not moving: self.z, self.cx, self.cy, self.alpha = self.tz, self.tcx, self.tcy, self.talpha
+        if self.closing and self.alpha < 0.05: self._done(); return
+        self.draw(Image.Resampling.BILINEAR if moving else Image.Resampling.LANCZOS)
+        if moving: self._aid = self.after(4, self._tick)
+        elif self.hi is None and self._hid is None and self.tz > 1.01: self._hid = self.after(10, self.load_hi)
+
+    def _done(self):
+        for i in (self._hid, self._rid, self._qid):
+            if i:
+                try: self.after_cancel(i)
+                except Exception: pass
+        cb = self.on_close
+        try: self.place_forget(); self.destroy()
+        except Exception: pass
+        cb()
+
+    def draw(self, resample):
+        if not self.lo: return
+        cw, ch, vh = self.area(); lo = self.lo; src = self.hi or lo; k = src.width / lo.width; z = max(0.05, self.z); cy0 = self.TOP + vh / 2
+        x0 = cw / 2 - self.cx * z; y0 = cy0 - self.cy * z; x1 = x0 + lo.width * z; y1 = y0 + lo.height * z
+        ix0, iy0, ix1, iy1 = max(x0, 0.0), max(y0, 0.0), min(x1, float(cw)), min(y1, float(ch))
+        if self._bg is None or self._bg.size != (cw, ch): self._bg = Image.new('RGB', (cw, ch), self.BG)
+        fr = self._bg.copy()
+        if ix1 - ix0 >= 1 and iy1 - iy0 >= 1:
+            if z < 2: ImageDraw.Draw(fr).rectangle((x0 + 6, y0 + 8, x1 + 6, y1 + 8), fill='#0A0A0A')   # bayangan halaman
+            box = (T.clamp((ix0 - x0) / z * k, 0, src.width), T.clamp((iy0 - y0) / z * k, 0, src.height), T.clamp((ix1 - x0) / z * k, 0, src.width), T.clamp((iy1 - y0) / z * k, 0, src.height))
+            if box[2] - box[0] >= 1 and box[3] - box[1] >= 1: fr.paste(src.resize((max(1, round(ix1 - ix0)), max(1, round(iy1 - iy0))), resample, box=box), (round(ix0), round(iy0)))
+        if self.alpha < 0.98: fr = Image.blend(self._bg, fr, max(0.0, self.alpha))
+        self.photo = ImageTk.PhotoImage(fr); self.itemconfig(self.img, image=self.photo)
+        self.itemconfig(self.t_zoom, text=f'{round(self.z * 100)}%' if self.tz > 1.01 else '', state='normal' if not self.closing else 'hidden')
+
+
+class PageArranger(ctk.CTkToplevel):
+    """Grid miniatur halaman dengan animasi. Item: {'k': 'cur'|'ext'|'blank', 'i': indeks halaman, 'd': id PDF sumber (ext)}.
+    run() -> daftar item hasil akhir, atau None bila dibatalkan. on_open='delete' membuang halaman terpilih (animasi sampah) begitu dialog tampil."""
+
+    def __init__(self, parent, doc, title, intro, ref_rect, items, sources, names, on_open=None):
         super().__init__(parent)
-        self.doc, self.sources, self.names, self.ref = doc, sources, names, ref_rect
-        self.title(title); self.geometry('1000x720'); self.minsize(680, 460); self.configure(fg_color=T.BG); self.transient(parent.winfo_toplevel())
-        self._uid = 0; self.items = [self._mk(it) for it in items]
+        self.doc, self.sources, self.names, self.ref, self.on_open = doc, sources, names, ref_rect, on_open
+        self.title(title); self.geometry('1000x720'); self.minsize(700, 480); self.configure(fg_color=T.BG); self.transient(parent.winfo_toplevel()); T.set_icon(self)
+        self._uid = 0; self.items = [self._mk(it) for it in items]; self.n_orig = sum(1 for it in self.items if it['k'] == 'cur')
         self.sel = {it['u'] for it in self.items if it.get('sel') or it['k'] != 'cur'}   # halaman baru langsung terpilih → bisa digeser sebagai satu blok
-        self.anchor = None; self.drag = None; self.result = None; self.pos = {}; self.num = {}; self.cols = 1; self.gx = GRID_PAD; self._cw = 0
-        self.pil = {}; self.photos = {}; self._pump_id = self._cfg_id = self._auto_id = None; self._pt = (0, 0)
+        self.anchor = None; self.drag = None; self.result = None; self.pos = {}; self.vis = {}; self.tw = {}; self.fly = []; self.num = {}; self.removed = 0
+        self.cols = 1; self.gx = GRID_PAD; self._cw = 0; self.pil = {}; self.photos = {}; self.rot_cache = {}; self.undo_st = []; self.redo_st = []
+        self.ghost = None; self.lid = 0.0; self.lid_to = 0.0; self.hot = False; self.d_rest = []; self.d_moved = []; self.d_slot = 0
+        self._pump_id = self._cfg_id = self._tick_id = self._flash_id = None; self._pt = (0, 0); self._root_pt = (0, 0); self._frame = 0; self.pv = None; self.pv_n = 0
         self._next_did = max(sources, default=-1) + 1; self.protocol('WM_DELETE_WINDOW', self.cancel)
 
         ctk.CTkLabel(self, text=title, font=T.font(18, 'bold'), text_color=T.INK).pack(anchor='w', padx=22, pady=(16, 0))
         ctk.CTkLabel(self, text=intro, font=T.font(12), text_color=T.MUTED, anchor='w', justify='left', wraplength=930).pack(fill='x', padx=22, pady=(2, 8))
         tb = ctk.CTkFrame(self, fg_color='transparent'); tb.pack(fill='x', padx=22, pady=(0, 8))
-        for label, cmd, w in (('+ Halaman kosong', self.add_blank, 142), ('+ Sisipkan PDF…', self.add_pdf, 138), ('Hapus / pulihkan', self.toggle_selected, 142),
+        self.undo_btn = T.pill(tb, '↶', self.undo, 'soft', height=34, width=40, size=14); self.undo_btn.pack(side='left', padx=(0, 4))
+        self.redo_btn = T.pill(tb, '↷', self.redo, 'soft', height=34, width=40, size=14); self.redo_btn.pack(side='left', padx=(0, 10))
+        for label, cmd, w in (('+ Halaman kosong', self.add_blank, 142), ('+ Sisipkan PDF…', self.add_pdf, 138), ('Hapus', self.delete_selected, 78),
                               ('⇤ Ke awal', lambda: self.move_sel_to(0), 92), ('Ke akhir ⇥', lambda: self.move_sel_to(None), 96)):
             T.pill(tb, label, cmd, 'soft', height=34, width=w, size=11).pack(side='left', padx=(0, 6))
         foot = ctk.CTkFrame(self, fg_color='transparent'); foot.pack(side='bottom', fill='x', padx=22, pady=14)
         self.apply_btn = T.pill(foot, 'Terapkan', self.apply, 'primary', height=42, width=120); self.apply_btn.pack(side='right')
         T.pill(foot, 'Batal', self.cancel, 'soft', height=42, width=96).pack(side='right', padx=8)
         self.summary = ctk.CTkLabel(foot, text='', font=T.font(12, 'bold'), text_color=T.MUTED); self.summary.pack(side='left')
-        area = tk.Frame(self, bg=T.SURFACE); area.pack(fill='both', expand=True, padx=22)
+        self.area = area = tk.Frame(self, bg=T.SURFACE); area.pack(fill='both', expand=True, padx=22)
         vs = ctk.CTkScrollbar(area, orientation='vertical', width=12, fg_color='transparent', button_color='#C4C4C4', button_hover_color='#9E9E9E'); vs.pack(side='right', fill='y', padx=(0, 2), pady=4)
         self.cv = cv = tk.Canvas(area, bg=T.SURFACE, highlightthickness=0, yscrollincrement=24); cv.pack(side='left', fill='both', expand=True)
         vs.configure(command=cv.yview); cv.configure(yscrollcommand=vs.set)
+        self.trash = tk.Canvas(area, width=72, height=88, bg=T.SURFACE, highlightthickness=0); self.trash.place(relx=1.0, rely=1.0, x=-26, y=-8, anchor='se')   # tempat sampah (di atas kanvas)
         cv.bind('<ButtonPress-1>', self.on_press); cv.bind('<B1-Motion>', self.on_move); cv.bind('<ButtonRelease-1>', self.on_release); cv.bind('<Configure>', self.on_cfg)
+        cv.bind('<Button-3>', self.on_rclick); cv.bind('<Button-2>', self.on_rclick)
         cv.bind('<MouseWheel>', lambda e: cv.yview_scroll(int(-e.delta / 120), 'units'))
         cv.bind('<Button-4>', lambda e: cv.yview_scroll(-1, 'units')); cv.bind('<Button-5>', lambda e: cv.yview_scroll(1, 'units'))
-        self.bind('<Escape>', lambda e: self.cancel()); self.bind('<Delete>', lambda e: self.toggle_selected()); self.bind('<Control-a>', lambda e: self.select_all())
-        self.bind('<Alt-Left>', lambda e: self.nudge(-1)); self.bind('<Alt-Right>', lambda e: self.nudge(1))
+        self.bind('<Escape>', lambda e: self.on_escape()); self.bind('<Delete>', lambda e: self.delete_selected()); self.bind('<BackSpace>', lambda e: self.delete_selected())
+        self.bind('<Control-a>', lambda e: self.select_all()); self.bind('<Control-z>', lambda e: self.undo()); self.bind('<Control-y>', lambda e: self.redo()); self.bind('<Control-Z>', lambda e: self.redo())
+        self.bind('<Alt-Left>', lambda e: self.nudge(-1)); self.bind('<Alt-Right>', lambda e: self.nudge(1)); self.bind('<space>', lambda e: self.preview_focus())
+        self.draw_trash(); self.update_undo_btns()
 
     # ── data ──
-    def _mk(self, it): self._uid += 1; return dict(it, u=self._uid, **{'del': bool(it.get('del'))})
+    def _mk(self, it): self._uid += 1; return dict(it, u=self._uid)
 
     def run(self):
-        self.after(80, lambda: (self.grab_set(), self.cv.focus_set(), self.redraw(), self.scroll_to_first_sel()))
-        self.wait_window(self); return self.result
+        def start():
+            self.grab_set(); self.cv.focus_set(); self.redraw(); self.scroll_to_first_sel()
+            if self.on_open == 'delete': self.after(350, self.delete_selected)
+        self.after(80, start); self.wait_window(self); return self.result
 
     def finish(self, res):
         self.result = res
-        for i in (self._pump_id, self._cfg_id, self._auto_id):
-            if i: self.after_cancel(i)
-        self._pump_id = self._cfg_id = self._auto_id = None
+        for i in (self._pump_id, self._cfg_id, self._tick_id, self._flash_id):
+            if i:
+                try: self.after_cancel(i)
+                except Exception: pass
+        self._pump_id = self._cfg_id = self._tick_id = self._flash_id = None
         try: self.grab_release()
         except Exception: pass
         self.destroy()
 
     def cancel(self): self.finish(None)
 
-    def apply(self):
-        final = [it for it in self.items if not it['del']]
-        if final: self.finish(final)
+    def on_escape(self):
+        if self.pv_open(): self.close_preview()
+        else: self.cancel()
 
-    # ── gambar ──
+    def apply(self):
+        if self.items: self.finish(list(self.items))
+
+    # ── undo / redo (setiap langkah) ──
+    def snap(self): return (list(self.items), set(self.sel))
+
+    def push_undo(self, op):
+        self.undo_st.append((self.snap(), op)); self.redo_st = []; del self.undo_st[:-200]; self.update_undo_btns()
+
+    def update_undo_btns(self):
+        self.undo_btn.configure(state='normal' if self.undo_st else 'disabled'); self.redo_btn.configure(state='normal' if self.redo_st else 'disabled')
+
+    def apply_snap(self, snap, fly, spawn):
+        items, sel = snap; old = dict(self.vis); new_u = {it['u'] for it in items}
+        flyers = [(it, (self.vis[it['u']][0] + IW / 2, self.vis[it['u']][1] + CY_OFF)) for it in self.items if fly and it['u'] not in new_u and it['u'] in self.vis]
+        self.items = list(items); self.sel = set(sel); self.transition(old, flyers=flyers, spawn=spawn); self.update_undo_btns()
+
+    def undo(self):
+        if self.drag and self.drag.get('on') or not self.undo_st: return
+        snap, op = self.undo_st.pop(); self.redo_st.append((self.snap(), op)); self.apply_snap(snap, False, 'trash' if op == 'delete' else 'drop')
+
+    def redo(self):
+        if self.drag and self.drag.get('on') or not self.redo_st: return
+        snap, op = self.redo_st.pop(); self.undo_st.append((self.snap(), op)); self.apply_snap(snap, op == 'delete', 'drop')
+
+    # ── miniatur ──
     def tkey(self, it): return (it['k'], it.get('d'), it['i'])
 
     def src_page(self, it): return self.doc[it['i']] if it['k'] == 'cur' else self.sources[it['d']][it['i']]
@@ -269,12 +520,35 @@ class PageArranger(ctk.CTkToplevel):
         except Exception: im = Image.new('RGB', (THUMB_W * 3 // 4, THUMB_H), '#EEEEEE')
         self.pil[key] = im
 
-    def photo(self, key, faded):
-        ph = self.photos.get((key, faded))
+    def blank_size(self):
+        s = min(THUMB_W / self.ref.width, THUMB_H / self.ref.height); return round(self.ref.width * s), round(self.ref.height * s)
+
+    def base_pil(self, it):
+        if it['k'] == 'blank': return Image.new('RGB', self.blank_size(), 'white')
+        self.load_thumb(it); return self.pil[self.tkey(it)]
+
+    def photo(self, key):
+        ph = self.photos.get(key)
+        if ph is None: ph = self.photos[key] = ImageTk.PhotoImage(self.pil[key])
+        return ph
+
+    def col_of(self, it): return {'cur': COL_CUR, 'ext': COL_EXT, 'blank': COL_BLANK}[it['k']]
+
+    def ghost_photo(self, it, ang):
+        key = ('g', self.tkey(it), ang); ph = self.rot_cache.get(key)
         if ph is None:
-            im = self.pil[key]
-            if faded: im = Image.blend(im, Image.new('RGB', im.size, 'white'), 0.6)
-            ph = self.photos[(key, faded)] = ImageTk.PhotoImage(im)
+            im = ImageOps.expand(self.base_pil(it), border=3, fill=T.RED).convert('RGBA')
+            if ang: im = im.rotate(ang, resample=Image.Resampling.BICUBIC, expand=True)
+            ph = self.rot_cache[key] = ImageTk.PhotoImage(im)
+        return ph
+
+    def fly_photo(self, it, step):
+        key = ('f', self.tkey(it), step); ph = self.rot_cache.get(key)
+        if ph is None:
+            im = ImageOps.expand(self.base_pil(it), border=2, fill='#8A8A8A'); f = 1 - 0.85 * step / 12
+            im = im.resize((max(6, round(im.width * f)), max(8, round(im.height * f))), Image.Resampling.BILINEAR).convert('RGBA')
+            if step: im = im.rotate(34 * step / 12, resample=Image.Resampling.BICUBIC, expand=True)
+            ph = self.rot_cache[key] = ImageTk.PhotoImage(im)
         return ph
 
     def pump(self):
@@ -291,24 +565,30 @@ class PageArranger(ctk.CTkToplevel):
             if self.tkey(it) in keys: self.draw_tile(it)
         self._pump_id = self.after(15, self.pump)
 
+    # ── tata letak & gambar ──
+    def cell_pos(self, c): r, cc = divmod(c, self.cols); return (self.gx + cc * CELL_W, GRID_PAD + r * CELL_H)
+
     def layout(self):
         w = max(self.cv.winfo_width(), CELL_W + 2 * GRID_PAD)
-        self.cols = max(1, (w - 2 * GRID_PAD) // CELL_W); self.gx = max(GRID_PAD, (w - self.cols * CELL_W) // 2); self.pos = {}
-        for n, it in enumerate(self.items):
-            r, c = divmod(n, self.cols); self.pos[it['u']] = (self.gx + c * CELL_W, GRID_PAD + r * CELL_H)
+        self.cols = max(1, (w - 2 * GRID_PAD) // CELL_W); self.gx = max(GRID_PAD, (w - self.cols * CELL_W) // 2)
+        self.pos = {it['u']: self.cell_pos(n) for n, it in enumerate(self.items)}
         rows = -(-len(self.items) // self.cols); self.cv.configure(scrollregion=(0, 0, w, 2 * GRID_PAD + rows * CELL_H))
 
     def renumber(self):
-        k = 0; self.num = {}
-        for it in self.items:
-            if not it['del']: k += 1; self.num[it['u']] = k
-        kept = k; added = sum(1 for it in self.items if not it['del'] and it['k'] != 'cur'); removed = sum(1 for it in self.items if it['del'] and it['k'] == 'cur')
-        if kept == 0: self.summary.configure(text='Minimal harus tersisa satu halaman.', text_color=T.RED); self.apply_btn.configure(state='disabled'); return
-        parts = [f'{kept} halaman hasil'] + ([f'{added} baru'] if added else []) + ([f'{removed} dihapus'] if removed else [])
-        self.summary.configure(text='  ·  '.join(parts), text_color=T.MUTED); self.apply_btn.configure(state='normal')
+        self.num = {it['u']: n for n, it in enumerate(self.items, 1)}; kept = len(self.items); added = sum(1 for it in self.items if it['k'] != 'cur')
+        self.removed = max(0, self.n_orig - sum(1 for it in self.items if it['k'] == 'cur'))
+        parts = [f'{kept} halaman hasil'] + ([f'{added} baru'] if added else []) + ([f'{self.removed} dibuang'] if self.removed else [])
+        self.summary.configure(text='  ·  '.join(parts), text_color=T.MUTED); self.apply_btn.configure(state='normal' if kept else 'disabled'); self.draw_trash()
+
+    def flash(self, msg):
+        self.summary.configure(text=msg, text_color=T.RED)
+        if self._flash_id: self.after_cancel(self._flash_id)
+        self._flash_id = self.after(1800, self.renumber)
 
     def redraw(self):
-        self.cv.delete('all'); self.layout(); self.renumber()
+        """Gambar ulang semua tanpa animasi (juga membatalkan animasi yang sedang berjalan)."""
+        if self.drag and self.drag.get('on'): self.drag = None
+        self.ghost = None; self.fly = []; self.tw = {}; self.cv.delete('all'); self.layout(); self.renumber(); self.vis = dict(self.pos)
         for it in self.items: self.draw_tile(it)
         if not self._pump_id: self._pump_id = self.after(10, self.pump)
 
@@ -318,31 +598,22 @@ class PageArranger(ctk.CTkToplevel):
 
     def draw_tile(self, it):
         c = self.cv; u = it['u']; c.delete(f't{u}')
-        if u not in self.pos: return
-        x, y = self.pos[u]; tg = ('tile', f't{u}'); iw, ih = CELL_W - 8, CELL_H - 8; sel = u in self.sel; k = it['k']
-        moving = bool(self.drag and self.drag['on'] and u in self.drag['uids']); col = {'cur': COL_CUR, 'ext': COL_EXT, 'blank': COL_BLANK}[k]
-        if sel: c.create_rectangle(x, y, x + iw, y + ih, fill=T.SURFACE_H, outline=T.INK, width=2, tags=tg)
-        cx, cy = x + iw / 2, y + 10 + THUMB_H / 2; ph = None
-        if k == 'blank':
-            s = min(THUMB_W / self.ref.width, THUMB_H / self.ref.height); tw, th = round(self.ref.width * s), round(self.ref.height * s)
+        if u not in self.pos or (self.drag and self.drag.get('on') and u in self.drag['uids']): return
+        x, y = self.vis.get(u) or self.pos[u]; tg = ('tile', f't{u}'); sel = u in self.sel; k = it['k']; col = self.col_of(it)
+        if sel: c.create_rectangle(x, y, x + IW, y + IH, fill=T.SURFACE_H, outline=T.INK, width=2, tags=tg)
+        cx, cy = x + IW / 2, y + CY_OFF
+        if k == 'blank': tw, th = self.blank_size(); ph = None
         else:
-            im = self.pil.get(self.tkey(it)); tw, th = im.size if im else (THUMB_W * 3 // 4, THUMB_H)
-            if im and not moving: ph = self.photo(self.tkey(it), it['del'])
+            im = self.pil.get(self.tkey(it)); tw, th = im.size if im else (THUMB_W * 3 // 4, THUMB_H); ph = self.photo(self.tkey(it)) if im else None
         x0, y0, x1, y1 = cx - tw / 2, cy - th / 2, cx + tw / 2, cy + th / 2
-        if moving: c.create_rectangle(x0, y0, x1, y1, fill=T.SURFACE_H, outline=col, dash=(4, 3), width=2, tags=tg)
+        if ph: c.create_image(cx, cy, image=ph, tags=tg)
         else:
-            if ph: c.create_image(cx, cy, image=ph, tags=tg)
-            else:
-                c.create_rectangle(x0, y0, x1, y1, fill='#FFFFFF', outline='', tags=tg)
-                c.create_text(cx, cy, text='Kosong' if k == 'blank' else '…', fill=T.MUTED, font=T.font(11 if k == 'blank' else 16), tags=tg)
-            c.create_rectangle(x0, y0, x1, y1, outline=col, width=1 if k == 'cur' else 3, tags=tg)
-            if it['del']: c.create_line(x0, y0, x1, y1, fill=T.RED, width=3, tags=tg); c.create_line(x1, y0, x0, y1, fill=T.RED, width=3, tags=tg)
-            bx, by = x + iw - 14, y + 14
-            c.create_oval(bx - 11, by - 11, bx + 11, by + 11, fill='#FFFFFF', outline=T.LINE, width=1, tags=tg)
-            c.create_text(bx, by, text='↺' if it['del'] else '✕', fill=T.INK if it['del'] else T.RED, font=T.font(10, 'bold'), tags=tg)
-        if it['del']: lab, lc = 'Dihapus', T.RED
-        else: lab, lc = str(self.num.get(u, '')), T.INK
-        c.create_text(cx, y + 10 + THUMB_H + 15, text=lab, fill=lc, font=T.font(12, 'bold'), tags=tg)
+            c.create_rectangle(x0, y0, x1, y1, fill='#FFFFFF', outline='', tags=tg)
+            c.create_text(cx, cy, text='Kosong' if k == 'blank' else '…', fill=T.MUTED, font=T.font(11 if k == 'blank' else 16), tags=tg)
+        c.create_rectangle(x0, y0, x1, y1, outline=col, width=1 if k == 'cur' else 3, tags=tg)
+        bx, by = x + IW - 14, y + 14
+        c.create_oval(bx - 11, by - 11, bx + 11, by + 11, fill='#FFFFFF', outline=T.LINE, width=1, tags=tg); c.create_text(bx, by, text='✕', fill=T.RED, font=T.font(10, 'bold'), tags=tg)
+        c.create_text(cx, y + 10 + THUMB_H + 15, text=str(self.num.get(u, '')), fill=T.INK, font=T.font(12, 'bold'), tags=tg)
         nm = self.names.get(it.get('d'), 'PDF'); nm = nm if len(nm) <= 15 else nm[:14] + '…'
         sub = {'cur': f"Asli · hal. {it['i'] + 1}", 'ext': f"{nm} · hal. {it['i'] + 1}", 'blank': 'Halaman kosong'}[k]
         c.create_text(cx, y + 10 + THUMB_H + 34, text=sub, fill=T.MUTED if k == 'cur' else col, font=T.font(10), tags=tg)
@@ -353,7 +624,10 @@ class PageArranger(ctk.CTkToplevel):
         if self._cfg_id: self.after_cancel(self._cfg_id)
         self._cfg_id = self.after(80, self._relayout)
 
-    def _relayout(self): self._cfg_id = None; self.redraw()
+    def _relayout(self):
+        self._cfg_id = None
+        if self.drag and self.drag.get('on'): self._cfg_id = self.after(200, self._relayout); return
+        self.redraw()
 
     def scroll_to(self, it):
         if it['u'] not in self.pos: return
@@ -366,6 +640,109 @@ class PageArranger(ctk.CTkToplevel):
         s = [it for it in self.items if it['u'] in self.sel]
         if s: self.scroll_to(next((it for it in s if it['k'] != 'cur'), s[0]))
 
+    # ── tempat sampah ──
+    def draw_trash(self):
+        c = self.trash; c.delete('all'); body = T.RED if self.hot else '#8A8A8A'
+        c.create_polygon(16, 40, 56, 40, 52, 80, 20, 80, fill=body, outline='')
+        for x, dx in ((28, -1), (36, 0), (44, 1)): c.create_line(x, 48, x + dx, 74, fill='#FFFFFF', width=2)
+        a = math.radians(-46 * self.lid); ca, sa = math.cos(a), math.sin(a)
+        def rot(px, py): dx, dy = px - 14, py - 35; return (14 + dx * ca - dy * sa, 35 + dx * sa + dy * ca)
+        c.create_polygon(*rot(12, 31), *rot(60, 31), *rot(60, 37), *rot(12, 37), fill=body, outline='')
+        c.create_line(*rot(28, 31), *rot(28, 26), *rot(44, 26), *rot(44, 31), fill=body, width=3)
+        if self.removed: c.create_oval(44, 4, 68, 28, fill=T.RED, outline='#FFFFFF', width=2); c.create_text(56, 16, text=str(self.removed), fill='#FFFFFF', font=T.font(10, 'bold'))
+
+    def trash_center(self):
+        return (self.trash.winfo_rootx() - self.cv.winfo_rootx() + 36 + self.cv.canvasx(0), self.trash.winfo_rooty() - self.cv.winfo_rooty() + 54 + self.cv.canvasy(0))
+
+    def over_trash(self):
+        x, y = self._root_pt; x0, y0 = self.trash.winfo_rootx(), self.trash.winfo_rooty()
+        return x0 - 12 <= x <= x0 + self.trash.winfo_width() + 12 and y0 - 12 <= y <= y0 + self.trash.winfo_height() + 12
+
+    # ── mesin animasi ──
+    def _ensure_tick(self):
+        if not self._tick_id and self.winfo_exists(): self._tick_id = self.after(16, self._tick)
+
+    def tween(self, u, fn, to, dur, delay=0.0):
+        self.tw[u] = {'t0': time.perf_counter(), 'delay': delay, 'dur': dur, 'fn': fn, 'to': to}; self._ensure_tick()
+
+    def glide(self, u, to, dur=0.28, ease=ease_cubic, delay=0.0):
+        fr = self.vis.get(u, to)
+        if abs(fr[0] - to[0]) + abs(fr[1] - to[1]) < 0.5 and u not in self.tw: return
+        self.tween(u, lambda s, fr=fr, to=to, ex=ease: (fr[0] + (to[0] - fr[0]) * ex(s), fr[1] + (to[1] - fr[1]) * ex(s)), to, dur, delay)
+
+    def busy_anim(self): return bool(self.tw or self.fly or self.ghost or abs(self.lid - self.lid_to) > 0.01)
+
+    def _tick(self):
+        self._tick_id = None
+        if not self.winfo_exists(): return
+        now = time.perf_counter(); self._frame += 1; c = self.cv
+        for u, tw in list(self.tw.items()):
+            el = now - tw['t0'] - tw['delay']
+            if el < 0: continue
+            s = min(1.0, el / tw['dur']); nx, ny = tw['to'] if s >= 1 else tw['fn'](s); ox, oy = self.vis.get(u, tw['to'])
+            if s >= 1: del self.tw[u]
+            c.move(f't{u}', nx - ox, ny - oy); self.vis[u] = (nx, ny)
+        T0 = self.trash_center() if self.fly else None
+        for f in list(self.fly):
+            el = now - f['t0'] - f['delay']
+            if el < 0: continue
+            s = min(1.0, el / f['dur']); e = s ** 1.7; sx, sy = f['S']; cx_, cy_ = (sx + T0[0]) / 2 - 30, min(sy, T0[1]) - 140
+            x = (1 - e) ** 2 * sx + 2 * (1 - e) * e * cx_ + e * e * T0[0]; y = (1 - e) ** 2 * sy + 2 * (1 - e) * e * cy_ + e * e * T0[1]; step = int(s * 12)
+            if step != f['step']: f['step'] = step; c.itemconfigure(f['id'], image=self.fly_photo(f['it'], step))
+            c.coords(f['id'], x, y)
+            if s >= 1: c.delete(f['id']); self.fly.remove(f)
+        d = self.drag
+        if d and d.get('on') and self.ghost:
+            self.update_slot(); px, py = c.canvasx(self._pt[0]), c.canvasy(self._pt[1]); g = self.ghost
+            for j, cd in enumerate(g['cards']):
+                k = 0.34 - 0.06 * j; tx, ty = px + 10 + 7 * j, py + 10 + 7 * j
+                cd['vx'] = (cd['vx'] + (tx - cd['x']) * k) * 0.66; cd['vy'] = (cd['vy'] + (ty - cd['y']) * k) * 0.66; cd['x'] += cd['vx']; cd['y'] += cd['vy']
+                ang = max(-14, min(14, round(-cd['vx'] * 1.1)))
+                if ang != cd['ang']: cd['ang'] = ang; c.itemconfigure(cd['id'], image=self.ghost_photo(cd['it'], ang))
+                c.coords(cd['id'], cd['x'], cd['y'])
+            if g['badge']: f0 = g['cards'][0]; bx, by = f0['x'] + THUMB_W / 2 - 4, f0['y'] - THUMB_H / 2 + 4; c.coords(g['badge'][0], bx - 13, by - 13, bx + 13, by + 13); c.coords(g['badge'][1], bx, by)
+            if self._frame % 2 == 0:
+                ey = self._pt[1]; h = c.winfo_height()
+                if ey < 36: c.yview_scroll(-1, 'units')
+                elif ey > h - 36: c.yview_scroll(1, 'units')
+            hot = self.over_trash()
+            if hot != self.hot: self.hot = hot; self.draw_trash()
+        self.lid_to = 1.0 if (self.fly or self.hot) else 0.0
+        if abs(self.lid - self.lid_to) > 0.01: self.lid += (self.lid_to - self.lid) * 0.35; self.draw_trash()
+        elif self.lid != self.lid_to: self.lid = self.lid_to; self.draw_trash()
+        if self.busy_anim(): self._tick_id = self.after(16, self._tick)
+
+    def transition(self, old_vis, flyers=None, spawn='drop', start=None):
+        """Susun ulang dengan animasi: tile yang sudah ada meluncur dari posisi lama, tile baru muncul (jatuh / keluar dari sampah), tile yang dibuang terbang ke sampah."""
+        self.redraw(); start = start or {}; n = 0
+        for it in self.items:
+            u = it['u']; fin = self.pos[u]; spring = False; delay = 0.0
+            if u in start: src = start[u]; spring = True; delay = min(0.03 * n, 0.2); n += 1
+            elif u in old_vis: src = old_vis[u]
+            else:
+                spring = True; delay = min(0.04 * n, 0.25); n += 1
+                if spawn == 'trash': tx, ty = self.trash_center(); src = (tx - IW / 2, ty - CY_OFF)
+                else: src = (fin[0], fin[1] - 50)
+            if abs(src[0] - fin[0]) + abs(src[1] - fin[1]) < 0.5: continue
+            self.cv.move(f't{u}', src[0] - fin[0], src[1] - fin[1]); self.vis[u] = src
+            self.glide(u, fin, dur=0.55 if spring else 0.3, ease=ease_spring if spring else ease_cubic, delay=delay)
+        now = time.perf_counter()
+        for n, (it, (cx, cy)) in enumerate((flyers or [])[:8]):
+            iid = self.cv.create_image(cx, cy, image=self.fly_photo(it, 0), tags=('fly',))
+            self.fly.append({'it': it, 'id': iid, 'S': (cx, cy), 't0': now, 'delay': 0.07 * n, 'dur': 0.55, 'step': 0})
+        self._ensure_tick()
+
+    def commit(self, new_items, op, start=None, sel=None, flyers=None, spawn='drop'):
+        self.push_undo(op); old = dict(self.vis); self.items = list(new_items)
+        if sel is not None: self.sel = set(sel)
+        self.transition(old, flyers=flyers, spawn=spawn, start=start)
+
+    def shake(self, msg):
+        """Goyang semua halaman (tindakan ditolak)."""
+        for u, b in list(self.vis.items()):
+            self.tween(u, lambda s, b=b: (b[0] + 9 * math.sin(s * math.pi * 7) * (1 - s), b[1]), b, 0.45)
+        self.flash(msg)
+
     # ── hit-test ──
     def index_at(self, cx, cy):
         lx, ly = cx - self.gx, cy - GRID_PAD
@@ -373,11 +750,11 @@ class PageArranger(ctk.CTkToplevel):
         c, r = int(lx // CELL_W), int(ly // CELL_H)
         if c >= self.cols: return None
         n = r * self.cols + c
-        if n >= len(self.items) or lx - c * CELL_W > CELL_W - 8 or ly - r * CELL_H > CELL_H - 8: return None
+        if n >= len(self.items) or lx - c * CELL_W > IW or ly - r * CELL_H > IH: return None
         return n
 
     def on_x(self, cx, cy, it):
-        x, y = self.pos[it['u']]; return abs(cx - (x + CELL_W - 8 - 14)) <= 13 and abs(cy - (y + 14)) <= 13
+        x, y = self.pos[it['u']]; return abs(cx - (x + IW - 14)) <= 13 and abs(cy - (y + 14)) <= 13
 
     def slot_at(self, cx, cy):
         n = len(self.items); r = max(0, min(int((cy - GRID_PAD) // CELL_H), (n - 1) // self.cols)); first = r * self.cols; last = min(n, first + self.cols)
@@ -390,66 +767,120 @@ class PageArranger(ctk.CTkToplevel):
             if not ctrl: self.sel = set(); self.refresh_tiles()
             self.drag = None; return
         it = self.items[n]
-        if self.on_x(cx, cy, it): it['del'] = not it['del']; self.refresh_tiles(); self.drag = None; return
+        if self.on_x(cx, cy, it): self.drag = None; self.delete_uids({it['u']}); return
         was = it['u'] in self.sel
-        if shift and self.anchor is not None:
-            a, b = sorted((self.anchor, n)); self.sel = {x['u'] for x in self.items[a:b + 1]}
+        if shift and self.anchor is not None: a, b = sorted((self.anchor, n)); self.sel = {x['u'] for x in self.items[a:b + 1]}
         else:
             if ctrl: self.sel ^= {it['u']}
             elif not was: self.sel = {it['u']}
             self.anchor = n
-        self.drag = {'n': n, 'x0': cx, 'y0': cy, 'on': False, 'uids': None, 'slot': n, 'collapse': was and not ctrl and not shift and len(self.sel) > 1}
         self.refresh_tiles()
-        if it['u'] not in self.sel: self.drag = None
+        self.drag = {'n': n, 'x0': cx, 'y0': cy, 'on': False, 'uids': None, 'collapse': was and not ctrl and not shift and len(self.sel) > 1} if it['u'] in self.sel else None
 
     def on_move(self, e):
-        d = self.drag
+        d = self.drag; self._pt = (e.x, e.y); self._root_pt = (e.x_root, e.y_root)
         if not d: return
-        self._pt = (e.x, e.y); cx, cy = self.cv.canvasx(e.x), self.cv.canvasy(e.y)
+        cx, cy = self.cv.canvasx(e.x), self.cv.canvasy(e.y)
         if not d['on']:
             if abs(cx - d['x0']) + abs(cy - d['y0']) < 6: return
-            d['on'] = True; d['uids'] = set(self.sel); self.cv.configure(cursor='fleur'); self.refresh_tiles(); self._auto()
-        self.drag_update()
+            d['on'] = True; self.begin_drag()
+        self.update_slot()
 
-    def drag_update(self):
+    def begin_drag(self):
+        uids = set(self.sel); self.drag['uids'] = uids
+        self.d_moved = [it for it in self.items if it['u'] in uids]; self.d_rest = [it for it in self.items if it['u'] not in uids]
+        first = next(n for n, it in enumerate(self.items) if it['u'] in uids); self.d_slot = sum(1 for it in self.items[:first] if it['u'] not in uids)
+        starts = {it['u']: self.vis.get(it['u'], self.pos[it['u']]) for it in self.d_moved}
+        for it in self.d_moved: self.cv.delete(f"t{it['u']}"); self.tw.pop(it['u'], None)
+        self.cv.configure(cursor='fleur'); self.make_ghost(starts); self.preview_layout(self.d_slot); self._ensure_tick()
+
+    def make_ghost(self, starts):
+        cards = [{'it': it, 'x': starts[it['u']][0] + IW / 2, 'y': starts[it['u']][1] + CY_OFF, 'vx': 0.0, 'vy': 0.0, 'ang': 0, 'id': None} for it in self.d_moved[:4]]
+        for cd in reversed(cards): cd['id'] = self.cv.create_image(cd['x'], cd['y'], image=self.ghost_photo(cd['it'], 0), tags=('ghost',))
+        badge = None
+        if len(self.d_moved) > 1:
+            o = self.cv.create_oval(0, 0, 0, 0, fill=T.RED, outline='#FFFFFF', width=2, tags=('ghost',)); t = self.cv.create_text(0, 0, text=str(len(self.d_moved)), fill='#FFFFFF', font=T.font(11, 'bold'), tags=('ghost',)); badge = (o, t)
+        self.ghost = {'cards': cards, 'badge': badge}
+
+    def preview_layout(self, slot):
+        """Tile lain bergeser membuka celah di titik sisip (live), celah ditandai bingkai merah putus-putus."""
+        k = len(self.d_moved)
+        for i, it in enumerate(self.d_rest):
+            u = it['u']; to = self.cell_pos(i if i < slot else i + k); cur = self.tw[u]['to'] if u in self.tw else self.vis.get(u)
+            if cur is None or abs(cur[0] - to[0]) + abs(cur[1] - to[1]) > 0.5: self.glide(u, to, dur=0.24)
+        self.cv.delete('gap')
+        for j in range(min(k, 24)):
+            x, y = self.cell_pos(slot + j); self.cv.create_rectangle(x + 2, y + 2, x + IW - 2, y + IH - 2, outline=T.RED, dash=(5, 4), width=2, tags=('gap',))
+        self.cv.tag_lower('gap')
+
+    def update_slot(self):
         d = self.drag
-        if not d or not d['on']: return
-        c = self.cv; cx, cy = c.canvasx(self._pt[0]), c.canvasy(self._pt[1]); d['slot'] = slot = self.slot_at(cx, cy); c.delete('drag')
-        first = next(it for it in self.items if it['u'] in d['uids']); im = self.pil.get(self.tkey(first)) if first['k'] != 'blank' else None
-        gx, gy = cx + 12, cy + 12
-        if im: c.create_image(gx, gy, image=self.photo(self.tkey(first), False), tags='drag'); w, h = im.size
-        else: w, h = THUMB_W * 3 // 4, THUMB_H; c.create_rectangle(gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2, fill='#FFFFFF', outline='', tags='drag')
-        c.create_rectangle(gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2, outline=T.RED, width=3, tags='drag')
-        if len(d['uids']) > 1:
-            c.create_oval(gx + w / 2 - 14, gy - h / 2 - 14, gx + w / 2 + 14, gy - h / 2 + 14, fill=T.RED, outline='#FFFFFF', width=2, tags='drag')
-            c.create_text(gx + w / 2, gy - h / 2, text=str(len(d['uids'])), fill='#FFFFFF', font=T.font(11, 'bold'), tags='drag')
-        n = len(self.items); row_last = min(n, (slot // self.cols) * self.cols + self.cols)
-        if slot < row_last: ix, iy = self.pos[self.items[slot]['u']]; ix -= 5
-        else: ix, iy = self.pos[self.items[slot - 1]['u']]; ix += CELL_W - 8 + 4
-        c.create_rectangle(ix - 2, iy, ix + 2, iy + CELL_H - 8, fill=T.RED, outline='', tags='drag')
-        c.create_oval(ix - 6, iy - 4, ix + 6, iy + 8, fill=T.RED, outline='', tags='drag'); c.create_oval(ix - 6, iy + CELL_H - 16, ix + 6, iy + CELL_H - 4, fill=T.RED, outline='', tags='drag')
-
-    def _auto(self):
-        """Gulir otomatis saat menyeret ke tepi atas/bawah daftar."""
-        self._auto_id = None; d = self.drag
         if not (d and d['on']): return
-        ey, h = self._pt[1], self.cv.winfo_height()
-        if ey < 36: self.cv.yview_scroll(-1, 'units')
-        elif ey > h - 36: self.cv.yview_scroll(1, 'units')
-        self.drag_update(); self._auto_id = self.after(40, self._auto)
+        s = max(0, min(self.slot_at(self.cv.canvasx(self._pt[0]), self.cv.canvasy(self._pt[1])), len(self.d_rest)))
+        if s != self.d_slot: self.d_slot = s; self.preview_layout(s)
 
     def on_release(self, e):
-        d, self.drag = self.drag, None; self.cv.delete('drag'); self.cv.configure(cursor='')
+        self._pt = (e.x, e.y); self._root_pt = (e.x_root, e.y_root); d = self.drag
         if not d: return
-        if d['on']:
-            idx = {n for n, it in enumerate(self.items) if it['u'] in d['uids']}
-            self.items = [self.items[i] for i in move_block(len(self.items), idx, d['slot'])]; self.redraw(); self.scroll_to_first_sel()
-        elif d['collapse']: self.sel = {self.items[d['n']]['u']}; self.refresh_tiles()
+        if not d['on']:
+            self.drag = None
+            if d['collapse']: self.sel = {self.items[d['n']]['u']}; self.refresh_tiles()
+            return
+        self.update_slot(); over = self.over_trash(); cards = self.ghost['cards']; slot = self.d_slot; moved, rest = self.d_moved, self.d_rest
+        centers = [(cards[min(j, len(cards) - 1)]['x'], cards[min(j, len(cards) - 1)]['y']) for j in range(len(moved))]
+        self.drag = None; self.ghost = None; self.hot = False; self.cv.delete('ghost'); self.cv.delete('gap'); self.cv.configure(cursor='')
+        if over and rest:   # dilepas di atas tempat sampah → dibuang
+            self.commit(rest, 'delete', sel=set(), flyers=[(it, c) for it, c in zip(moved, centers)])
+        else:
+            if over: self.flash('Minimal harus tersisa satu halaman.')
+            new = rest[:slot] + moved + rest[slot:]; start = {it['u']: (c[0] - IW / 2, c[1] - CY_OFF) for it, c in zip(moved, centers)}
+            if [it['u'] for it in new] != [it['u'] for it in self.items]: self.commit(new, 'move', start=start)
+            else: self.transition(dict(self.vis), start=start)
+
+    # ── preview halaman (klik kanan / spasi): mode perbesar dengan zoom scroll halus ──
+    def pv_open(self): return bool(self.pv and self.pv.winfo_exists() and not self.pv.closing)
+
+    def on_rclick(self, e):
+        n = self.index_at(self.cv.canvasx(e.x), self.cv.canvasy(e.y))
+        if n is not None: self.show_preview(n)
+
+    def preview_focus(self):
+        if self.pv_open(): self.close_preview(); return 'break'
+        n = self.anchor if self.anchor is not None and self.anchor < len(self.items) else (next((i for i, it in enumerate(self.items) if it['u'] in self.sel), None))
+        if n is not None: self.show_preview(n)
+        return 'break'
+
+    def pv_render(self, n, mw, mh):
+        it = self.items[n]
+        if it['k'] == 'blank':
+            s = min(mw / self.ref.width, mh / self.ref.height); return Image.new('RGB', (max(1, round(self.ref.width * s)), max(1, round(self.ref.height * s))), 'white')
+        try:
+            pg = self.src_page(it); r = pg.rect; s = min(mw / r.width, mh / r.height); pix = pg.get_pixmap(matrix=fitz.Matrix(s, s), alpha=False)
+            return Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+        except Exception: return Image.new('RGB', (max(2, int(mw) // 2), max(2, int(mh) // 2)), '#EEEEEE')
+
+    def pv_title(self, n):
+        it = self.items[n]; nm = self.names.get(it.get('d'), 'PDF')
+        src = {'cur': 'halaman asli ' + str(it['i'] + 1), 'ext': f"{nm} · hal. {it['i'] + 1}", 'blank': 'halaman kosong'}[it['k']]
+        return f'Halaman {n + 1} dari {len(self.items)}  ·  {src}'
+
+    def show_preview(self, n):
+        if not 0 <= n < len(self.items): return
+        if self.pv_open(): self.pv.go(n); return
+        self.pv_n = n; self.pv = PagePreview(self, self.pv_render, len(self.items), self.pv_title, n, self._pv_closed); self.pv.open()
+
+    def close_preview(self):
+        if self.pv_open(): self.pv.close()
+
+    def _pv_closed(self):
+        self.pv = None
+        try: self.cv.focus_set()
+        except Exception: pass
 
     # ── tombol & keyboard ──
     def insert_items(self, new):
         idx = [n for n, it in enumerate(self.items) if it['u'] in self.sel]; at = idx[-1] + 1 if idx else len(self.items)
-        self.items[at:at] = new; self.sel = {it['u'] for it in new}; self.anchor = at; self.redraw(); self.scroll_to(new[0])
+        items = list(self.items); items[at:at] = new; self.anchor = at; self.commit(items, 'insert', sel={it['u'] for it in new}); self.scroll_to(new[0])
 
     def add_blank(self): self.insert_items([self._mk({'k': 'blank', 'i': 0})])
 
@@ -461,24 +892,27 @@ class PageArranger(ctk.CTkToplevel):
         did = self._next_did; self._next_did += 1; self.sources[did] = d; self.names[did] = Path(p).name
         self.insert_items([self._mk({'k': 'ext', 'd': did, 'i': i}) for i in range(d.page_count)])
 
-    def toggle_selected(self):
-        t = [it for it in self.items if it['u'] in self.sel]
-        if not t: return
-        to = not all(it['del'] for it in t)
-        for it in t: it['del'] = to
-        self.refresh_tiles()
+    def delete_uids(self, uids):
+        uids = set(uids)
+        if not uids: return
+        if len(self.items) - len(uids) < 1: self.shake('Minimal harus tersisa satu halaman.'); return
+        flyers = [(it, (self.vis[it['u']][0] + IW / 2, self.vis[it['u']][1] + CY_OFF)) for it in self.items if it['u'] in uids and it['u'] in self.vis]
+        self.commit([it for it in self.items if it['u'] not in uids], 'delete', sel=set(), flyers=flyers)
+
+    def delete_selected(self): self.delete_uids(set(self.sel))
 
     def select_all(self): self.sel = {it['u'] for it in self.items}; self.refresh_tiles()
 
     def move_sel_to(self, slot):
         idx = {n for n, it in enumerate(self.items) if it['u'] in self.sel}
         if not idx: return
-        self.items = [self.items[i] for i in move_block(len(self.items), idx, len(self.items) if slot is None else slot)]; self.redraw(); self.scroll_to_first_sel()
+        order = move_block(len(self.items), idx, len(self.items) if slot is None else slot)
+        if order != list(range(len(order))): self.commit([self.items[i] for i in order], 'move'); self.scroll_to_first_sel()
 
     def nudge(self, d):
         idx = sorted(n for n, it in enumerate(self.items) if it['u'] in self.sel)
         if not idx or (d < 0 and idx[0] == 0) or (d > 0 and idx[-1] == len(self.items) - 1): return
-        self.items = [self.items[i] for i in move_block(len(self.items), set(idx), idx[0] - 1 if d < 0 else idx[-1] + 2)]; self.redraw(); self.scroll_to_first_sel()
+        self.commit([self.items[i] for i in move_block(len(self.items), set(idx), idx[0] - 1 if d < 0 else idx[-1] + 2)], 'move'); self.scroll_to_first_sel()
 
 
 # ───────────── Jendela editor ─────────────
@@ -494,7 +928,7 @@ class PDFEditor(ctk.CTkFrame):
     def __init__(self, master, app=None):
         super().__init__(master, fg_color=T.BG, corner_radius=0); self.app = app
         self.doc = None; self.path = None; self.pno = 0; self.zoom = 1.2
-        self.undo = []; self.dirty = False; self.drag = None; self.photo = None; self.img_path = None
+        self.undo = []; self.redo_st = []; self.dirty = False; self.drag = None; self.photo = None; self.img_path = None
         self.ox = self.OFF; self.ph = 0; self.tool_btns = {}
         self.tool = ctk.StringVar(value='edit'); self.size_var = ctk.StringVar(value='12'); self.color = (0, 0, 0)
         self.page_var = ctk.StringVar(value='1')
@@ -504,7 +938,7 @@ class PDFEditor(ctk.CTkFrame):
         self.ui_family = next((f for f in ('Arial', 'Liberation Sans', 'DejaVu Sans', 'Helvetica') if f in fams), 'Helvetica')
         self._build()
         top = self.winfo_toplevel()
-        for key, fn in (('<Control-z>', self.do_undo), ('<Control-s>', self.save), ('<Prior>', lambda: self.goto(self.pno - 1)), ('<Next>', lambda: self.goto(self.pno + 1))):
+        for key, fn in (('<Control-z>', self.do_undo), ('<Control-y>', self.do_redo), ('<Control-Z>', self.do_redo), ('<Control-s>', self.save), ('<Prior>', lambda: self.goto(self.pno - 1)), ('<Next>', lambda: self.goto(self.pno + 1))):
             top.bind(key, (lambda f: lambda e: f() if self.winfo_ismapped() and self.doc and not self._typing() else None)(fn), add='+')
         self.canvas.bind('<Configure>', self.on_configure); self.canvas.bind('<Double-Button-1>', self.on_double)
         for key, fn in (('<Delete>', self.delete_selected), ('<BackSpace>', self.delete_selected), ('<Escape>', lambda: self.select(None)),
@@ -526,7 +960,8 @@ class PDFEditor(ctk.CTkFrame):
         bar = ctk.CTkFrame(self, fg_color=T.BG, corner_radius=0, height=60); bar.pack(fill='x'); bar.pack_propagate(False)
         T.pill(bar, 'Buka', self.ask_open, 'soft', height=38, width=76).pack(side='left', padx=(20, 6), pady=11)
         T.pill(bar, 'Simpan', self.save, 'primary', height=38, width=92).pack(side='left', padx=6)
-        T.pill(bar, '↶', self.do_undo, 'soft', height=38, width=42, size=15).pack(side='left', padx=6)
+        T.pill(bar, '↶', self.do_undo, 'soft', height=38, width=42, size=15).pack(side='left', padx=(6, 2))
+        T.pill(bar, '↷', self.do_redo, 'soft', height=38, width=42, size=15).pack(side='left', padx=(2, 6))
         T.pill(bar, 'Cari', self.open_search, 'soft', height=38, width=62).pack(side='left', padx=6)
 
         self.pages_btn = T.pill(bar, 'Halaman  ▾', self.page_menu, 'soft', height=38, width=118)
@@ -632,11 +1067,15 @@ class PDFEditor(ctk.CTkFrame):
         else: self.show_empty()
 
     # ── File ──
-    def confirm_discard(self):
+    def confirm_discard(self, incoming=None):
+        """True = boleh lanjut, False = batal. Bila `incoming` (path PDF yang baru dilepas) diberikan, ada pilihan ketiga 'Mo gabung?' → hasilnya 'merge'."""
         if not (self.doc and self.dirty): return True
-        r = messagebox.askyesnocancel('Perubahan belum disimpan', 'Simpan perubahan sebelum melanjutkan?', parent=self)
-        if r is None: return False
-        return self.save() if r else True
+        choices = [('Jadi disimpan gak?', 'save', 'primary')] + ([('Mo gabung?', 'merge', 'soft')] if incoming else []) + [('Buang aja', 'discard', 'soft')]
+        msg = f'{Path(self.path).name} sudah kamu edit tapi belum disimpan.' + (f'\n\nFile yang baru dilepas: {Path(incoming).name}' if incoming else '')
+        r = ask_choice(self, 'Perubahan belum disimpan', msg, choices)
+        if r is None: return False   # jendela ditutup / Esc = batal
+        if r == 'merge': return 'merge'
+        return self.save() if r == 'save' else True
 
     def ask_open(self):
         if not self.confirm_discard(): return
@@ -650,13 +1089,14 @@ class PDFEditor(ctk.CTkFrame):
             doc = fitz.open(stream=Path(path).read_bytes(), filetype='pdf')  # dari memori: file tidak terkunci
             if doc.needs_pass:
                 pw = simpledialog.askstring('Password', 'PDF terkunci. Masukkan password:', show='*', parent=self)
-                if not pw or not doc.authenticate(pw): messagebox.showerror('Gagal', 'Password salah.', parent=self); return
+                if not pw or not doc.authenticate(pw): messagebox.showerror('Gagal', 'Password salah.', parent=self); return False
         except Exception as e:
-            messagebox.showerror('Gagal membuka PDF', str(e), parent=self); return
-        self.doc, self.path, self.pno, self.undo, self.dirty = doc, path, 0, [], False; self.objs = {}; self.sel = None; self.hits = []; self.hit_i = -1
+            messagebox.showerror('Gagal membuka PDF', str(e), parent=self); return False
+        self.doc, self.path, self.pno, self.undo, self.redo_st, self.dirty = doc, path, 0, [], [], False; self.objs = {}; self.sel = None; self.hits = []; self.hit_i = -1
         self.set_title(Path(path).name); self._show_dock(True); self.refresh_tools(); self.update_idletasks(); self.fit_width()
         self.set_status(self.HINT[self.tool.get()])
         if self.sbar_on: self.run_search()
+        return True
 
     def export_bytes(self):
         if not self.objs: return self.doc.tobytes(garbage=3, deflate=True)
@@ -664,10 +1104,10 @@ class PDFEditor(ctk.CTkFrame):
         try: burn_objs(tmp, self.objs); return tmp.tobytes(garbage=3, deflate=True)
         finally: tmp.close()
 
-    def save(self):
+    def save(self, suggest=None):
         if not self.doc: return False
-        src = Path(self.path)
-        p = filedialog.asksaveasfilename(parent=self, defaultextension='.pdf', initialdir=str(src.parent), initialfile=src.stem + ('' if src.stem.endswith('_edited') else '_edited') + '.pdf', filetypes=[('PDF', '*.pdf')])
+        src = Path(self.path); name = suggest or (src.stem + ('' if src.stem.endswith('_edited') else '_edited') + '.pdf')
+        p = filedialog.asksaveasfilename(parent=self, defaultextension='.pdf', initialdir=str(src.parent), initialfile=name, filetypes=[('PDF', '*.pdf')])
         if not p: return False
         try: Path(p).write_bytes(self.export_bytes())
         except Exception as e: messagebox.showerror('Gagal menyimpan', str(e), parent=self); return False
@@ -675,8 +1115,16 @@ class PDFEditor(ctk.CTkFrame):
 
     def set_title(self, name=''): self.winfo_toplevel().title('Document Image Compressor' + (f'  —  {name}' if name else ''))
 
-    def open_checked(self, path):
-        if self.confirm_discard(): self.open_pdf(path)
+    def open_checked(self, path, offer_merge=False):
+        r = self.confirm_discard(path if offer_merge else None)
+        if r == 'merge': self.merge_into_current(path)
+        elif r: self.open_pdf(path)
+
+    def merge_into_current(self, path):
+        """'Mo gabung?': PDF yang dilepas ditambahkan ke dokumen yang sedang diedit (edit yang belum disimpan tetap ada); urutannya bisa diatur di dialog."""
+        other = open_pdf_file(path, self)
+        if other is None: return
+        self.open_arranger('Gabung PDF', self.cur_items() + [{'k': 'ext', 'd': 0, 'i': i} for i in range(other.page_count)], {0: other}, {0: Path(path).name})
 
     def use_image(self, path):
         self.img_path = path; self.tool.set('img'); self.refresh_tools(); self.set_status('Gambar siap — seret kotak di halaman untuk menempatkannya.')
@@ -745,6 +1193,7 @@ class PDFEditor(ctk.CTkFrame):
 
     # ── Mutasi dengan undo (dokumen + objek overlay) ──
     def push_undo(self, with_doc):
+        self.redo_st = []
         self.undo.append((self.doc.tobytes() if with_doc else None, copy.deepcopy(self.objs)))
         while len(self.undo) > 15 or (len(self.undo) > 1 and sum(len(u[0] or b'') for u in self.undo) > 300 * 1024 * 1024): self.undo.pop(0)  # batasi memori untuk PDF besar
 
@@ -769,7 +1218,13 @@ class PDFEditor(ctk.CTkFrame):
 
     def do_undo(self):
         if not self.doc or not self.undo: self.set_status('Tidak ada yang bisa di-undo.'); return
+        self.redo_st.append((self.doc.tobytes(), copy.deepcopy(self.objs))); del self.redo_st[:-15]
         self.restore(self.undo.pop()); self.dirty = True; self.render(); self.refresh_tools(); self.invalidate_search(); self.set_status('Undo.')
+
+    def do_redo(self):
+        if not self.doc or not self.redo_st: self.set_status('Tidak ada yang bisa di-redo.'); return
+        self.undo.append((self.doc.tobytes(), copy.deepcopy(self.objs))); self.restore(self.redo_st.pop())
+        self.dirty = True; self.render(); self.refresh_tools(); self.invalidate_search(); self.set_status('Redo.')
 
     # ── Operasi halaman ──
     def rotate_page(self):
@@ -783,24 +1238,24 @@ class PDFEditor(ctk.CTkFrame):
         to = t if d < 0 else (t + 1 if t + 1 < c else -1)
         if self.mutate(lambda: self.doc.move_page(n, to), 'Halaman dipindah.', True): self.goto(t)
 
-    ARR_INTRO = ('Seret halaman ke posisi yang diinginkan (garis merah = tempat jatuhnya). Klik untuk memilih, Ctrl/Shift+klik untuk memilih banyak lalu seret bersama-sama. '
-                 'Klik ✕ pada halaman untuk menghapusnya. Bingkai merah/biru = halaman baru. Dokumen tidak berubah sampai Anda menekan Terapkan.')
+    ARR_INTRO = ('Seret halaman ke posisi yang diinginkan; halaman lain bergeser membuka celah. Klik untuk memilih, Ctrl/Shift+klik untuk memilih banyak lalu seret bersama-sama. '
+                 'Klik ✕ atau seret ke tempat sampah untuk membuang. Klik kanan / Spasi = preview besar. Salah langkah? ↶ (Ctrl+Z). Dokumen tidak berubah sampai Anda menekan Terapkan.')
 
     def cur_items(self): return [{'k': 'cur', 'i': i} for i in range(self.doc.page_count)]
 
-    def open_arranger(self, title, items, sources=None, names=None):
+    def open_arranger(self, title, items, sources=None, names=None, on_open=None):
         """Dialog susun halaman (urutan, sisip, hapus) lalu terapkan hasilnya sebagai satu langkah undo. Dipakai oleh Atur, Gabung PDF, Tambah kosong, dan Hapus."""
         if not self.doc: return
-        sources = {} if sources is None else sources; names = {} if names is None else names
+        sources = {} if sources is None else sources; names = {} if names is None else names; merged = False
         n, pno = self.doc.page_count, self.pno; ref = fitz.Rect(self.doc[pno].rect)
         snap = fitz.open(stream=self.export_bytes(), filetype='pdf') if self.objs else self.doc  # miniatur ikut menampilkan teks/gambar yang belum disimpan
         try:
-            try: final = PageArranger(self, snap, title, self.ARR_INTRO, ref, items, sources, names).run()
+            try: final = PageArranger(self, snap, title, self.ARR_INTRO, ref, items, sources, names, on_open).run()
             finally:
                 if snap is not self.doc: snap.close()
             if final is None: return
             if [(it['k'], it['i']) for it in final] == [('cur', i) for i in range(n)]: self.set_status('Tidak ada perubahan.'); return
-            added = sum(1 for it in final if it['k'] != 'cur'); removed = n - sum(1 for it in final if it['k'] == 'cur')
+            added = sum(1 for it in final if it['k'] != 'cur'); removed = n - sum(1 for it in final if it['k'] == 'cur'); merged = any(it['k'] == 'ext' for it in final)
             msg = ', '.join(([f'{added} halaman ditambahkan'] if added else []) + ([f'{removed} halaman dihapus'] if removed else []) or ['Urutan halaman diubah']) + '.'
             focus = next((i for i, it in enumerate(final) if it['k'] != 'cur'), next((i for i, it in enumerate(final) if it['i'] == pno), 0))
             def go():
@@ -814,8 +1269,22 @@ class PDFEditor(ctk.CTkFrame):
                     else: self.doc.new_page(-1, width=ref.width, height=ref.height); order.append(self.doc.page_count - 1)
                 self.doc.select(order)
             if self.mutate(go, msg, True): self.goto(focus)
+            else: merged = False
         finally:
             for d in sources.values(): d.close()
+        if merged: self.after_merge()
+
+    def after_merge(self):
+        """Setelah gabung: tampilkan ukuran akhir dan tawarkan kompres (kalau ya → simpan, lalu buka halaman Kompres dengan file itu)."""
+        self.set_status('Menghitung ukuran akhir…'); self.update_idletasks()
+        try: size = len(self.export_bytes())
+        except Exception as e: self.set_status(f'Ukuran akhir tidak bisa dihitung: {e}'); return
+        pages = self.doc.page_count; self.set_status(f'Hasil gabungan: {pages} halaman · {fmt_size(size)} (belum disimpan)')
+        r = ask_choice(self, 'Gabung selesai', 'Filemu butuh dikompres gak?', [('Gas?', 'gas', 'primary'), ('Gak perlu!', None, 'soft')], big=fmt_size(size), sub=f'ukuran akhir · {pages} halaman · belum disimpan')
+        if r != 'gas': return
+        if self.app is None or not hasattr(self.app, 'send_to_compress'): self.set_status('Simpan dulu, lalu kompres lewat menu Kompres.'); return
+        if self.save(suggest=Path(self.path).stem + ('' if Path(self.path).stem.endswith('_gabungan') else '_gabungan') + '.pdf'): self.app.send_to_compress(self.path)
+        else: self.set_status('Penyimpanan dibatalkan, jadi belum dikompres.')
 
     def arrange_pages(self):
         if not self.doc: return
@@ -823,7 +1292,7 @@ class PDFEditor(ctk.CTkFrame):
 
     def delete_page(self):
         if not self.doc: return
-        items = self.cur_items(); items[self.pno].update(sel=True, **{'del': True}); self.open_arranger('Hapus halaman', items)
+        items = self.cur_items(); items[self.pno]['sel'] = True; self.open_arranger('Hapus halaman', items, on_open='delete')
 
     def blank_page(self):
         if not self.doc: return
@@ -837,6 +1306,26 @@ class PDFEditor(ctk.CTkFrame):
         if other is None: return
         n = self.pno + 1; cur = self.cur_items()
         self.open_arranger('Gabung PDF', cur[:n] + [{'k': 'ext', 'd': 0, 'i': i} for i in range(other.page_count)] + cur[n:], {0: other}, {0: Path(p).name})
+
+    # ── Seret & lepas file ke Editor ──
+    def handle_drop(self, files):
+        pdfs = [f for f in files if Path(f).suffix.lower() == '.pdf']; imgs = [f for f in files if Path(f).suffix.lower() in ('.png', '.jpg', '.jpeg')]
+        if len(pdfs) >= 2: self.drop_combine(pdfs)
+        elif pdfs: self.open_checked(pdfs[0], offer_merge=True)   # bila dokumen yang terbuka sudah diedit: "Jadi disimpan gak?" / "Mo gabung?" / "Buang aja"
+        elif imgs and self.doc: self.use_image(imgs[0])
+        else: self.set_status('Di Editor PDF, seret file PDF (atau gambar PNG/JPG untuk disisipkan).')
+
+    def drop_combine(self, pdfs):
+        names = ', '.join(Path(f).name for f in pdfs[:3]) + (f' (+{len(pdfs) - 3} lagi)' if len(pdfs) > 3 else '')
+        r = ask_choice(self, 'Gabung PDF', f'{len(pdfs)} PDF dilepas: {names}. Gabung jadi satu?', [('Gabung?', 'ya', 'primary'), ('Eh salah', None, 'soft')])
+        if r != 'ya' or not self.confirm_discard() or not self.open_pdf(pdfs[0]): return
+        sources, names_by = {}, {}
+        for i, f in enumerate(pdfs[1:]):
+            d = open_pdf_file(f, self)
+            if d is not None: sources[i] = d; names_by[i] = Path(f).name
+        if not sources: self.set_status('Tidak ada PDF lain yang bisa digabung.'); return
+        extra = [{'k': 'ext', 'd': did, 'i': i} for did, d in sources.items() for i in range(d.page_count)]
+        self.open_arranger('Gabung PDF', self.cur_items() + extra, sources, names_by)
 
     # ── Pencarian teks (Ctrl+F) ──
     def open_search(self):
@@ -923,7 +1412,7 @@ class PDFEditor(ctk.CTkFrame):
     # ── Ekstrak / pisah halaman ──
     def ask_extract(self):
         n = self.doc.page_count
-        dlg = ctk.CTkToplevel(self); dlg.title('Ekstrak / pisah halaman'); dlg.geometry('540x500'); dlg.configure(fg_color=T.BG); dlg.transient(self.winfo_toplevel()); dlg.resizable(False, False)
+        dlg = ctk.CTkToplevel(self); dlg.title('Ekstrak / pisah halaman'); dlg.geometry('540x500'); dlg.configure(fg_color=T.BG); dlg.transient(self.winfo_toplevel()); dlg.resizable(False, False); T.set_icon(dlg)
         ctk.CTkLabel(dlg, text='Ekstrak / pisah halaman', font=T.font(18, 'bold'), text_color=T.INK).pack(anchor='w', padx=24, pady=(20, 2))
         ctk.CTkLabel(dlg, text=f'Dokumen ini punya {n} halaman.', font=T.font(12), text_color=T.MUTED).pack(anchor='w', padx=24)
         ctk.CTkLabel(dlg, text='Halaman yang diambil', font=T.font(13, 'bold'), text_color=T.INK).pack(anchor='w', padx=24, pady=(16, 6))
@@ -1062,7 +1551,7 @@ class PDFEditor(ctk.CTkFrame):
 
     def ask_text(self, title, initial=''):
         """Dialog teks multi-baris (Enter = baris baru, Ctrl+Enter = simpan)."""
-        dlg = ctk.CTkToplevel(self); dlg.title(title); dlg.geometry('480x310'); dlg.configure(fg_color=T.BG); dlg.transient(self.winfo_toplevel()); dlg.resizable(False, False)
+        dlg = ctk.CTkToplevel(self); dlg.title(title); dlg.geometry('480x310'); dlg.configure(fg_color=T.BG); dlg.transient(self.winfo_toplevel()); dlg.resizable(False, False); T.set_icon(dlg)
         ctk.CTkLabel(dlg, text=title, font=T.font(16, 'bold'), text_color=T.INK).pack(anchor='w', padx=22, pady=(18, 8))
         box = ctk.CTkTextbox(dlg, height=150, corner_radius=16, border_width=1, border_color=T.LINE, fg_color=T.SURFACE, text_color=T.INK, font=(self.ui_family, 14)); box.pack(fill='x', padx=22)
         box.insert('1.0', initial); res = {'v': None}

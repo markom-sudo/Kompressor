@@ -20,6 +20,12 @@ Aplikasi desktop Windows untuk **memperkecil ukuran dokumen** (XLSX, XLSM, DOCX,
 - Edit teks, tambah teks (font **Arial**) dan gambar/tanda tangan yang bisa **digeser dan diubah ukurannya**, sorot, hapus area, coret.
 - **Cari teks** (Ctrl+F), **ekstrak / pisah halaman**, putar, geser, tambah, gabung, dan hapus halaman; Undo (Ctrl+Z).
 
+**Gabung PDF**
+- Seret 2+ PDF ke jendela → *Gabung?* / *Eh salah*; setelah digabung ditampilkan ukuran akhir dan tawaran kompres (*Gas?* / *Gak perlu!*).
+- Seret PDF ke Editor yang belum disimpan → *Jadi disimpan gak?* / *Mo gabung?* / *Buang aja*.
+- Menu klik kanan Explorer **Gabung PDF lalu kompres** (pasang lewat tombol *Menu klik kanan*).
+- Dialog susun halaman: klik kanan = perbesar (zoom scroll halus, geser, Esc untuk keluar).
+
 ## Menjalankan dari kode sumber
 ```
 py -m pip install -r requirements.txt

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Kompres? — kompres gambar dokumen + Editor PDF (UI minimalis ala Pinterest)."""
-import os, shutil, tempfile, threading, queue, zipfile, io, math, json
+"""Document Image Compressor v8 — kompresi + PDF Editor (UI minimalis ala Pinterest)."""
+import os, sys, shutil, tempfile, threading, queue, zipfile, io, math, json, socket, time
 from pathlib import Path
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
@@ -15,7 +15,7 @@ try:
 except Exception:
     DND_OK = False; _DndBase = object
 import theme as T
-from pdf_editor import PDFEditor
+from pdf_editor import PDFEditor, ask_choice, combine_pdfs, unique_path, natural_key
 ImageFile.LOAD_TRUNCATED_IMAGES = False
 
 CHUNK = 4 * 1024 * 1024
@@ -26,9 +26,9 @@ MEDIA_MARKERS = ('/media/', '/pictures/')
 
 # Profiles are deliberately conservative: native document text is not rasterized.
 PRESETS = {
-    'Meh':      {'quality': 92, 'scale': 1.00, 'dpi': 220, 'desc': 'Kualitas gambar paling dekat ke asli'},
-    'Hihuu':    {'quality': 84, 'scale': 0.96, 'dpi': 150, 'desc': 'Hemat ruang, detail tetap terjaga'},
-    'Josjis':   {'quality': 76, 'scale': 0.90, 'dpi': 110, 'desc': 'Ukuran sekecil mungkin, teks tetap utuh'},
+    'Ringan':   {'quality': 92, 'scale': 1.00, 'dpi': 220, 'desc': 'Kualitas gambar paling dekat ke asli'},
+    'Seimbang': {'quality': 84, 'scale': 0.96, 'dpi': 150, 'desc': 'Hemat ruang, detail tetap terjaga'},
+    'Maksimal': {'quality': 76, 'scale': 0.90, 'dpi': 110, 'desc': 'Ukuran sekecil mungkin, teks tetap utuh'},
 }
 
 
@@ -248,9 +248,105 @@ def short(text, n):
     return text if len(text) <= n else text[:n - 1] + '…'
 
 
+# ───────────── Satu jendela untuk banyak file (menu klik kanan Explorer) ─────────────
+# Explorer menjalankan satu proses per file terpilih. Proses pertama membuka port lokal (127.0.0.1) dan
+# mengumpulkan file dari proses lain, supaya semua file muncul di satu jendela.
+IPC_PORT = int(os.environ.get('DIC_IPC_PORT', '49733'))
+ipc_inbox = queue.Queue()
+
+
+def parse_args(argv):
+    mode = 'combine' if '--combine' in argv else 'open'
+    return [os.path.abspath(a) for a in argv if not a.startswith('--') and os.path.isfile(a)], mode
+
+
+def ipc_send(payload, timeout=0.6):
+    try:
+        with socket.create_connection(('127.0.0.1', IPC_PORT), timeout=timeout) as c:
+            c.sendall(json.dumps(payload).encode('utf-8') + b'\n'); c.settimeout(timeout)
+            return c.recv(16).startswith(b'DIC-OK')   # jabat tangan: pastikan yang menjawab memang aplikasi ini
+    except OSError: return False
+
+
+def _ipc_serve(srv):
+    while True:
+        try: conn, _ = srv.accept()
+        except OSError: return
+        try:
+            conn.settimeout(1.0); data = b''
+            while not data.endswith(b'\n') and len(data) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk: break
+                data += chunk
+            msg = json.loads(data.decode('utf-8'))
+            if isinstance(msg, dict) and isinstance(msg.get('files'), list):
+                conn.sendall(b'DIC-OK\n'); ipc_inbox.put({'files': [f for f in msg['files'] if isinstance(f, str)], 'mode': 'combine' if msg.get('mode') == 'combine' else 'open'})
+        except Exception: pass
+        finally: conn.close()
+
+
+def ipc_bind():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name != 'nt': srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # Linux/Mac: abaikan TIME_WAIT. Di Windows JANGAN (memungkinkan dua pendengar di port yang sama)
+    try: srv.bind(('127.0.0.1', IPC_PORT)); srv.listen(16)
+    except OSError: srv.close(); return None
+    threading.Thread(target=_ipc_serve, args=(srv,), daemon=True).start(); return srv
+
+
+def ipc_start(files, mode):
+    """(server, diteruskan). Diteruskan=True: jendela lain sudah berjalan dan menerima file → proses ini cukup keluar."""
+    for _ in range(12 if files else 1):
+        if files and ipc_send({'files': files, 'mode': mode}): return None, True
+        srv = ipc_bind()
+        if srv: return srv, False
+        if not files: break
+        time.sleep(0.25)   # proses saudara mungkin baru saja membuka port; coba lagi
+    return None, False
+
+
+CTX_KEY = r'Software\Classes\SystemFileAssociations\.pdf\shell\KompressorGabung'
+
+
+def ctx_command():
+    if getattr(sys, 'frozen', False): return f'"{sys.executable}" --combine "%1"'
+    py = Path(sys.executable); pyw = py.with_name('pythonw.exe')
+    return f'"{pyw if pyw.exists() else py}" "{Path(__file__).resolve()}" --combine "%1"'
+
+
+def ctx_installed():
+    if os.name != 'nt': return False
+    import winreg
+    try: winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CURRENT_USER, CTX_KEY)); return True
+    except OSError: return False
+
+
+def ctx_current():
+    """Perintah yang tersimpan di registry ('' bila belum terpasang)."""
+    if os.name != 'nt': return ''
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CTX_KEY + r'\command') as k: return winreg.QueryValueEx(k, '')[0]
+    except OSError: return ''
+
+
+def ctx_install():
+    import winreg
+    icon = f'"{sys.executable}",0' if getattr(sys, 'frozen', False) else (T.ICON_PATH if os.path.exists(T.ICON_PATH) else sys.executable)
+    # 'Document' = Explorer menjalankan satu proses per file terpilih (bekerja untuk berapa pun file); semuanya dikumpulkan jadi satu jendela lewat IPC di atas.
+    # (Model 'Player' hanya meneruskan satu path lewat "%1" pada sebagian versi Windows, sehingga menu tampak "tidak berfungsi".)
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CTX_KEY) as k:
+        winreg.SetValueEx(k, '', 0, winreg.REG_SZ, 'Gabung PDF lalu kompres'); winreg.SetValueEx(k, 'MultiSelectModel', 0, winreg.REG_SZ, 'Document'); winreg.SetValueEx(k, 'Icon', 0, winreg.REG_SZ, icon)
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CTX_KEY + r'\command') as k: winreg.SetValueEx(k, '', 0, winreg.REG_SZ, ctx_command())
+
+
+def ctx_uninstall():
+    import winreg
+    for key in (CTX_KEY + r'\command', CTX_KEY):
+        try: winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+        except OSError: pass
+
+
 SETTINGS_PATH = Path.home() / '.document_image_compressor.json'
-DEFAULT_CHOICE = 'Hihuu'
-LEGACY_NAMES = {'Ringan': 'Meh', 'Seimbang': 'Hihuu', 'Maksimal': 'Josjis'}  # nama lama di file pengaturan
 
 
 class App(ctk.CTk, _DndBase):
@@ -260,31 +356,35 @@ class App(ctk.CTk, _DndBase):
             try: self.TkdndVersion = TkinterDnD._require(self)
             except Exception: globals()['DND_OK'] = False
         ctk.set_appearance_mode('light'); ctk.set_default_color_theme('green')
-        self.title('Kompres?'); self.geometry('1100x820'); self.minsize(1040, 700); self.configure(fg_color=T.BG); self.after(400, lambda: T.set_app_icon(self))
+        self.title('Document Image Compressor'); self.geometry('1100x820'); self.minsize(940, 700); self.configure(fg_color=T.BG); T.set_icon(self)
         self.events = queue.Queue(); self.busy = False; self.estimate_token = 0; self.page_key = 'compress'; self.last_dst = ''
         self.files = []; self.out_dir = ''; self.cancel_ev = threading.Event(); self.output_var = ctk.StringVar()
         try: st = json.loads(SETTINGS_PATH.read_text(encoding='utf-8'))
         except Exception: st = {}
-        self.last_dir = st.get('last_dir', '') if os.path.isdir(st.get('last_dir', '')) else ''; self.choice = DEFAULT_CHOICE
+        self.last_dir = st.get('last_dir', '') if os.path.isdir(st.get('last_dir', '')) else ''; self.choice = 'Seimbang'; self.ctx_asked = bool(st.get('ctx_asked'))
         self.target_var = ctk.StringVar(value=str(st.get('target', '78')))
-        self.mode_var = ctk.StringVar(value='preset'); self.preset_var = ctk.StringVar(value=DEFAULT_CHOICE)
-        self.est_labels = {}; self.cards = {}
-        self._build(); self.show_page('compress'); self.select(LEGACY_NAMES.get(st.get('choice'), st.get('choice')) if LEGACY_NAMES.get(st.get('choice'), st.get('choice')) in (*PRESETS, 'Target') else DEFAULT_CHOICE); self.refresh_start()
-        self.after(100, self.poll); self.protocol('WM_DELETE_WINDOW', self.on_close); self.after(400, self.setup_dnd)
+        self.mode_var = ctk.StringVar(value='preset'); self.preset_var = ctk.StringVar(value='Seimbang')
+        self.est_labels = {}; self.cards = {}; self.pend_files = []; self.pend_mode = 'open'; self.flush_id = None; self.flush_retry = False
+        self._build(); self.show_page('compress'); self.select(st.get('choice') if st.get('choice') in (*PRESETS, 'Target') else 'Seimbang'); self.refresh_start()
+        self.after(100, self.poll); self.protocol('WM_DELETE_WINDOW', self.on_close); self.after(400, self.setup_dnd); self.after(1200, self.ctx_startup)
 
     # ── Kerangka: nav atas + dua halaman ──
     def _build(self):
         nav = ctk.CTkFrame(self, fg_color=T.BG, corner_radius=0, height=68); nav.pack(fill='x'); nav.pack_propagate(False)
         brand = ctk.CTkFrame(nav, fg_color='transparent'); brand.pack(side='left', padx=(24, 0))
-        lg = T.logo_image(); self.logo_img = ctk.CTkImage(light_image=lg, size=(round(42 * lg.width / lg.height), 42))
-        ctk.CTkLabel(brand, text='', image=self.logo_img).pack(side='left')
-        ctk.CTkLabel(brand, text='Kompres?', font=T.font(20, 'bold'), text_color=T.RED).pack(side='left', padx=(10, 0))
+        hdr = T.header_image(46)   # gambar 'push': tumpukan halaman merah, orang hitam
+        if hdr: ctk.CTkLabel(brand, text='', image=hdr).pack(side='left')
+        ctk.CTkLabel(brand, text='Kompres?', font=T.font(22, 'bold'), text_color=T.RED).pack(side='left', padx=(12, 0))
         seg = ctk.CTkFrame(nav, fg_color=T.SURFACE, corner_radius=24); seg.place(relx=.5, rely=.5, anchor='center')
         self.nav_btns = {}
         for key, label in (('compress', 'Kompres'), ('editor', 'Editor PDF')):
             b = ctk.CTkButton(seg, text=label, width=112, height=38, corner_radius=19, font=T.font(13, 'bold'), command=lambda k=key: self.show_page(k))
             b.pack(side='left', padx=(14, 4) if key == 'compress' else (4, 14), pady=4); self.nav_btns[key] = b
+        if os.name == 'nt': T.pill(nav, 'Menu klik kanan', self.open_ctx_dialog, 'ghost', height=34, width=128, size=11).pack(side='right', padx=(0, 24))
         ctk.CTkFrame(self, height=1, fg_color=T.LINE, corner_radius=0).pack(fill='x')
+        foot = ctk.CTkFrame(self, fg_color=T.BG, corner_radius=0, height=30); foot.pack(side='bottom', fill='x'); foot.pack_propagate(False)   # footer (dipasang sebelum body supaya selalu di dasar jendela)
+        ctk.CTkFrame(foot, height=1, fg_color=T.LINE, corner_radius=0).pack(fill='x', side='top')
+        ctk.CTkLabel(foot, text='Markom Elitech (C) 2026', font=T.font(11), text_color=T.MUTED).pack(expand=True)
         self.body = ctk.CTkFrame(self, fg_color=T.BG, corner_radius=0); self.body.pack(fill='both', expand=True)
         self.editor = PDFEditor(self.body, self)
         self.compress_page = ctk.CTkFrame(self.body, fg_color=T.BG, corner_radius=0)
@@ -341,7 +441,7 @@ class App(ctk.CTk, _DndBase):
             self.est_labels[name] = lbl
             self._bind_select(card, name)
         card = self._card(grid, 3, 'Target')
-        ctk.CTkLabel(card, text='Karepe dewe', font=T.font(17, 'bold'), text_color=T.INK, anchor='w').pack(anchor='w', padx=18, pady=(16, 2))
+        ctk.CTkLabel(card, text='Target', font=T.font(17, 'bold'), text_color=T.INK, anchor='w').pack(anchor='w', padx=18, pady=(16, 2))
         self.target_desc = ctk.CTkLabel(card, text='Kejar ukuran akhir tertentu', font=T.font(11), text_color=T.MUTED, wraplength=150, justify='left', anchor='w'); self.target_desc.pack(anchor='w', padx=18)
         line = ctk.CTkFrame(card, fg_color='transparent'); line.pack(side='bottom', anchor='w', padx=18, pady=(0, 14))
         self.target_entry = ctk.CTkEntry(line, textvariable=self.target_var, width=84, height=38, corner_radius=19, border_color=T.LINE, fg_color='#FFFFFF', justify='center', font=T.font(15, 'bold'))
@@ -379,7 +479,7 @@ class App(ctk.CTk, _DndBase):
         for c in w.winfo_children(): self._bind_select(c, name)
 
     def save_settings(self):
-        try: SETTINGS_PATH.write_text(json.dumps({'choice': self.choice, 'target': self.target_var.get(), 'last_dir': self.last_dir}), encoding='utf-8')
+        try: SETTINGS_PATH.write_text(json.dumps({'choice': self.choice, 'target': self.target_var.get(), 'last_dir': self.last_dir, 'ctx_asked': self.ctx_asked}), encoding='utf-8')
         except Exception: pass
 
     def select(self, name):
@@ -476,17 +576,82 @@ class App(ctk.CTk, _DndBase):
     def on_drop(self, event):
         files = self.expand_paths(self.tk.splitlist(event.data))
         if not files: return
-        if self.page_key == 'editor':
-            f = files[0]; ext = Path(f).suffix.lower()
-            if ext == '.pdf': self.editor.open_checked(f)
-            elif ext in ('.png', '.jpg', '.jpeg') and self.editor.doc: self.editor.use_image(f)
-            else: self.editor.set_status('Di Editor PDF, seret file PDF (atau gambar PNG/JPG untuk disisipkan).')
-            return
+        if self.page_key == 'editor': self.editor.handle_drop(files); return
         if self.busy: return
         ok = [f for f in files if Path(f).suffix.lower() in SUPPORTED]
         if not ok: messagebox.showwarning('Format tidak didukung', 'Format yang didukung: ' + ', '.join(sorted(SUPPORTED))); return
         self.load_files(ok)
         if len(ok) < len(files): self.status.configure(text=f'{len(files) - len(ok)} file dilewati (format tidak didukung).')
+
+    # ── Dari Editor / Explorer ke halaman Kompres ──
+    def bring_front(self):
+        try: self.deiconify(); self.lift(); self.attributes('-topmost', True); self.after(400, lambda: self.attributes('-topmost', False)); self.focus_force()
+        except Exception: pass
+
+    def send_to_compress(self, path, note=''):
+        """Pindah ke halaman Kompres dengan file ini sebagai objek kompres."""
+        self.show_page('compress'); self.load_files([path])
+        if note: self.status.configure(text=note)
+
+    def queue_args(self, files, mode):
+        """Kumpulkan file dari beberapa proses (Explorer menjalankan satu proses per file), lalu proses sekaligus setelah jeda singkat."""
+        self.bring_front()
+        if mode == 'combine': self.pend_mode = 'combine'
+        for f in files:
+            if f not in self.pend_files: self.pend_files.append(f)
+        if self.flush_id: self.after_cancel(self.flush_id)
+        self.flush_id = self.after(1500 if mode == 'combine' else 300, self.flush_pending)
+
+    def flush_pending(self):
+        self.flush_id = None; files, mode = self.pend_files, self.pend_mode; self.pend_files = []; self.pend_mode = 'open'
+        if not files: return
+        if self.busy: messagebox.showinfo('Sedang memproses', 'Tunggu proses kompresi yang berjalan selesai dulu.'); return
+        if mode == 'combine':
+            pdfs = sorted([f for f in files if f.lower().endswith('.pdf')], key=natural_key)   # urutan nama (A→Z), seperti tampilan Explorer
+            if len(pdfs) < 2:
+                if not self.flush_retry:   # proses Explorer lain bisa telat tiba (komputer lambat): tunggu sekali lagi sebelum menyerah
+                    self.flush_retry = True; self.pend_files, self.pend_mode = files, 'combine'; self.status.configure(text='Menunggu file PDF lainnya…'); self.flush_id = self.after(3000, self.flush_pending); return
+                self.flush_retry = False; self.status.configure(text=''); messagebox.showinfo('Gabung PDF', 'Pilih minimal 2 file PDF untuk digabung.'); return
+            self.flush_retry = False; self.combine_and_load(pdfs)
+        else: self.show_page('compress'); self.load_files(files)
+
+    def combine_and_load(self, pdfs):
+        self.show_page('compress'); self.status.configure(text=f'Menggabungkan {len(pdfs)} PDF…'); first = Path(pdfs[0])
+        def work():
+            try:
+                for folder in (first.parent, Path.home()):   # folder sumber dulu; kalau tidak bisa ditulis, folder pengguna
+                    try:
+                        dst = unique_path(folder, first.stem + '_gabungan', '.pdf'); pages, skipped = combine_pdfs(pdfs, dst)
+                        self.events.put(('combined', str(dst), len(pdfs), pages, skipped, None)); return
+                    except OSError: continue
+                raise OSError('Tidak bisa menyimpan hasil gabungan.')
+            except Exception as e: self.events.put(('combined', '', 0, 0, [], str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def ctx_startup(self):
+        """Windows: perbarui menu klik kanan bila lokasi aplikasi berubah; tawarkan pemasangan satu kali saja."""
+        if os.name != 'nt' or self.pend_files or self.flush_id or self.busy: return
+        try:
+            if ctx_installed():
+                if ctx_current() != ctx_command(): ctx_install()
+                return
+            if self.ctx_asked: return
+            self.ctx_asked = True; self.save_settings()
+            r = ask_choice(self, 'Menu klik kanan Explorer', 'Mau ditambahkan menu "Gabung PDF lalu kompres" di klik kanan Explorer?\n\nPilih 2 PDF atau lebih → klik kanan → (Windows 11: Tampilkan opsi lainnya) → Gabung PDF lalu kompres.', [('Pasang', 'yes', 'primary'), ('Nanti saja', None, 'soft')])
+            if r == 'yes': ctx_install(); messagebox.showinfo('Menu klik kanan', 'Terpasang. Coba klik kanan 2 file PDF di Explorer.')
+        except Exception: pass
+
+    def open_ctx_dialog(self):
+        on = ctx_installed()
+        msg = ('Menu "Gabung PDF lalu kompres" sudah terpasang di klik kanan Explorer.' if on else 'Pasang menu klik kanan di Explorer.') + (
+            '\n\nCara pakai: pilih 2 PDF atau lebih → klik kanan → (Windows 11: Tampilkan opsi lainnya) → Gabung PDF lalu kompres. '
+            'PDF digabung urut nama file, lalu langsung siap dikompres.\n\nJangan pindahkan folder aplikasi setelah dipasang; kalau dipindah, pasang ulang.')
+        r = ask_choice(self, 'Menu klik kanan Explorer', msg, [('Hapus menu' if on else 'Pasang', 'toggle', 'primary'), ('Tutup', None, 'soft')])
+        if r != 'toggle': return
+        try:
+            (ctx_uninstall if on else ctx_install)()
+            messagebox.showinfo('Menu klik kanan', 'Menu dihapus.' if on else 'Terpasang. Coba klik kanan 2 file PDF di Explorer.')
+        except Exception as e: messagebox.showerror('Menu klik kanan', f'Gagal: {e}')
 
     # ── File ──
     def pick_input(self):
@@ -611,9 +776,16 @@ class App(ctk.CTk, _DndBase):
 
     def poll(self):
         try:
+            while True: m = ipc_inbox.get_nowait(); self.queue_args(m['files'], m['mode'])
+        except queue.Empty: pass
+        try:
             while True:
                 item = self.events.get_nowait()
-                if item[0] == 'estimate':
+                if item[0] == 'combined':
+                    _, dst, n, pages, skipped, err = item
+                    if err: self.status.configure(text=''); messagebox.showerror('Gagal menggabung', err)
+                    else: self.send_to_compress(dst, f'Digabung dari {n} PDF · {pages} halaman' + (f' · {len(skipped)} file dilewati' if skipped else '') + '  →  siap dikompres')
+                elif item[0] == 'estimate':
                     _, token, data, count, failed = item
                     if token == self.estimate_token:
                         if failed and failed == len(self.files):
@@ -641,4 +813,8 @@ class App(ctk.CTk, _DndBase):
 
 
 if __name__ == '__main__':
-    app = App(); app.mainloop()
+    _files, _mode = parse_args(sys.argv[1:]); _srv, _forwarded = ipc_start(_files, _mode)
+    if _forwarded: sys.exit(0)   # jendela lain sudah berjalan dan menerima file ini
+    app = App()
+    if _files: app.queue_args(_files, _mode)
+    app.mainloop()

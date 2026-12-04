@@ -41,3 +41,15 @@ Dock alat di bawah: Edit teks | Teks | Sorot | Hapus | Gambar/TTD | Coret.
    opsi menghapus halaman dari dokumen setelah diekstrak.
  - Undo Ctrl+Z, Simpan Ctrl+S, zoom tombol -/+ atau Ctrl+scroll, PageUp/PageDown pindah halaman.
 Batasan: PDF hasil scan tidak punya teks (tidak bisa dicari/diedit; pakai Hapus lalu Teks); tidak ada OCR.
+
+F. PERBESAR HALAMAN (di dialog Atur / Gabung halaman)
+Klik kanan (atau Spasi) pada halaman = mode perbesar. Roda mouse = zoom halus ke arah kursor, seret = geser,
+dobel-klik = 1x / 2.5x, tombol panah kiri-kanan = halaman lain, Esc = keluar.
+
+G. GABUNG PDF DARI EXPLORER
+Pilih 2 PDF atau lebih > klik kanan > (Windows 11: Tampilkan opsi lainnya) > "Gabung PDF lalu kompres".
+Menu dipasang lewat tombol "Menu klik kanan" di kanan atas (aplikasi juga menawarkannya sekali saat pertama dibuka).
+Alternatif tanpa menu: seret 2+ PDF ke jendela aplikasi ("Gabung?" / "Eh salah"), atau seret 1 PDF ke Editor yang
+dokumennya belum disimpan: "Jadi disimpan gak?" / "Mo gabung?" / "Buang aja".
+
+Ikon aplikasi: Kompresor.ico. Gambar header: logo_push.png (keduanya harus ada di folder yang sama dengan skrip saat membangun EXE).
