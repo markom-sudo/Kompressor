@@ -175,6 +175,312 @@ def burn_objs(doc, objs):
                 page.insert_image(r, filename=o['path'], keep_proportion=False, rotate=page.rotation)
 
 
+def open_pdf_file(path, parent):
+    """Buka PDF dari memori (file tidak terkunci), tanya password bila perlu. None bila gagal (pesan error sudah ditampilkan)."""
+    try:
+        d = fitz.open(stream=Path(path).read_bytes(), filetype='pdf')
+        if d.needs_pass:
+            pw = simpledialog.askstring('Password', f'{Path(path).name} terkunci. Masukkan password:', show='*', parent=parent)
+            if not pw or not d.authenticate(pw): d.close(); messagebox.showerror('Gagal', 'Password salah.', parent=parent); return None
+        if d.page_count == 0: d.close(); raise ValueError('PDF ini tidak punya halaman.')
+        return d
+    except Exception as e: messagebox.showerror('Gagal membuka PDF', str(e), parent=parent); return None
+
+
+# ───────────── Dialog susun halaman (seret untuk memindah, gaya Adobe) ─────────────
+CELL_W, CELL_H, THUMB_W, THUMB_H, GRID_PAD = 148, 218, 116, 156, 16
+COL_CUR, COL_EXT, COL_BLANK = '#BDBDBD', T.RED, '#2F6FEB'
+
+
+def move_block(n, moving, slot):
+    """Urutan baru (daftar indeks lama) bila blok `moving` dipindah ke titik sisip `slot` (0..n = sebelum item ke-slot pada urutan lama)."""
+    mv = [i for i in range(n) if i in moving]; rest = [i for i in range(n) if i not in moving]
+    s = slot - sum(1 for i in mv if i < slot)
+    return rest[:s] + mv + rest[s:]
+
+
+class PageArranger(ctk.CTkToplevel):
+    """Grid miniatur halaman. Item: {'k': 'cur'|'ext'|'blank', 'i': indeks halaman, 'd': id PDF sumber (ext), 'del': ditandai hapus}.
+    run() -> daftar item hasil akhir (tanpa yang dihapus), atau None bila dibatalkan."""
+
+    def __init__(self, parent, doc, title, intro, ref_rect, items, sources, names):
+        super().__init__(parent)
+        self.doc, self.sources, self.names, self.ref = doc, sources, names, ref_rect
+        self.title(title); self.geometry('1000x720'); self.minsize(680, 460); self.configure(fg_color=T.BG); self.transient(parent.winfo_toplevel())
+        self._uid = 0; self.items = [self._mk(it) for it in items]
+        self.sel = {it['u'] for it in self.items if it.get('sel') or it['k'] != 'cur'}   # halaman baru langsung terpilih → bisa digeser sebagai satu blok
+        self.anchor = None; self.drag = None; self.result = None; self.pos = {}; self.num = {}; self.cols = 1; self.gx = GRID_PAD; self._cw = 0
+        self.pil = {}; self.photos = {}; self._pump_id = self._cfg_id = self._auto_id = None; self._pt = (0, 0)
+        self._next_did = max(sources, default=-1) + 1; self.protocol('WM_DELETE_WINDOW', self.cancel)
+
+        ctk.CTkLabel(self, text=title, font=T.font(18, 'bold'), text_color=T.INK).pack(anchor='w', padx=22, pady=(16, 0))
+        ctk.CTkLabel(self, text=intro, font=T.font(12), text_color=T.MUTED, anchor='w', justify='left', wraplength=930).pack(fill='x', padx=22, pady=(2, 8))
+        tb = ctk.CTkFrame(self, fg_color='transparent'); tb.pack(fill='x', padx=22, pady=(0, 8))
+        for label, cmd, w in (('+ Halaman kosong', self.add_blank, 142), ('+ Sisipkan PDF…', self.add_pdf, 138), ('Hapus / pulihkan', self.toggle_selected, 142),
+                              ('⇤ Ke awal', lambda: self.move_sel_to(0), 92), ('Ke akhir ⇥', lambda: self.move_sel_to(None), 96)):
+            T.pill(tb, label, cmd, 'soft', height=34, width=w, size=11).pack(side='left', padx=(0, 6))
+        foot = ctk.CTkFrame(self, fg_color='transparent'); foot.pack(side='bottom', fill='x', padx=22, pady=14)
+        self.apply_btn = T.pill(foot, 'Terapkan', self.apply, 'primary', height=42, width=120); self.apply_btn.pack(side='right')
+        T.pill(foot, 'Batal', self.cancel, 'soft', height=42, width=96).pack(side='right', padx=8)
+        self.summary = ctk.CTkLabel(foot, text='', font=T.font(12, 'bold'), text_color=T.MUTED); self.summary.pack(side='left')
+        area = tk.Frame(self, bg=T.SURFACE); area.pack(fill='both', expand=True, padx=22)
+        vs = ctk.CTkScrollbar(area, orientation='vertical', width=12, fg_color='transparent', button_color='#C4C4C4', button_hover_color='#9E9E9E'); vs.pack(side='right', fill='y', padx=(0, 2), pady=4)
+        self.cv = cv = tk.Canvas(area, bg=T.SURFACE, highlightthickness=0, yscrollincrement=24); cv.pack(side='left', fill='both', expand=True)
+        vs.configure(command=cv.yview); cv.configure(yscrollcommand=vs.set)
+        cv.bind('<ButtonPress-1>', self.on_press); cv.bind('<B1-Motion>', self.on_move); cv.bind('<ButtonRelease-1>', self.on_release); cv.bind('<Configure>', self.on_cfg)
+        cv.bind('<MouseWheel>', lambda e: cv.yview_scroll(int(-e.delta / 120), 'units'))
+        cv.bind('<Button-4>', lambda e: cv.yview_scroll(-1, 'units')); cv.bind('<Button-5>', lambda e: cv.yview_scroll(1, 'units'))
+        self.bind('<Escape>', lambda e: self.cancel()); self.bind('<Delete>', lambda e: self.toggle_selected()); self.bind('<Control-a>', lambda e: self.select_all())
+        self.bind('<Alt-Left>', lambda e: self.nudge(-1)); self.bind('<Alt-Right>', lambda e: self.nudge(1))
+
+    # ── data ──
+    def _mk(self, it): self._uid += 1; return dict(it, u=self._uid, **{'del': bool(it.get('del'))})
+
+    def run(self):
+        self.after(80, lambda: (self.grab_set(), self.cv.focus_set(), self.redraw(), self.scroll_to_first_sel()))
+        self.wait_window(self); return self.result
+
+    def finish(self, res):
+        self.result = res
+        for i in (self._pump_id, self._cfg_id, self._auto_id):
+            if i: self.after_cancel(i)
+        self._pump_id = self._cfg_id = self._auto_id = None
+        try: self.grab_release()
+        except Exception: pass
+        self.destroy()
+
+    def cancel(self): self.finish(None)
+
+    def apply(self):
+        final = [it for it in self.items if not it['del']]
+        if final: self.finish(final)
+
+    # ── gambar ──
+    def tkey(self, it): return (it['k'], it.get('d'), it['i'])
+
+    def src_page(self, it): return self.doc[it['i']] if it['k'] == 'cur' else self.sources[it['d']][it['i']]
+
+    def load_thumb(self, it):
+        key = self.tkey(it)
+        if key in self.pil: return
+        try:
+            pg = self.src_page(it); r = pg.rect; s = min(THUMB_W / r.width, THUMB_H / r.height)
+            pix = pg.get_pixmap(matrix=fitz.Matrix(s, s), alpha=False); im = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+        except Exception: im = Image.new('RGB', (THUMB_W * 3 // 4, THUMB_H), '#EEEEEE')
+        self.pil[key] = im
+
+    def photo(self, key, faded):
+        ph = self.photos.get((key, faded))
+        if ph is None:
+            im = self.pil[key]
+            if faded: im = Image.blend(im, Image.new('RGB', im.size, 'white'), 0.6)
+            ph = self.photos[(key, faded)] = ImageTk.PhotoImage(im)
+        return ph
+
+    def pump(self):
+        """Render miniatur bertahap (yang terlihat dulu) supaya dialog tetap responsif untuk PDF besar."""
+        self._pump_id = None
+        if not self.winfo_exists(): return
+        todo = [it for it in self.items if it['k'] != 'blank' and self.tkey(it) not in self.pil]
+        if not todo: return
+        top = self.cv.canvasy(0); bot = top + self.cv.winfo_height()
+        todo.sort(key=lambda it: not (it['u'] in self.pos and self.pos[it['u']][1] + CELL_H > top and self.pos[it['u']][1] < bot))
+        keys = set()
+        for it in todo[:4]: self.load_thumb(it); keys.add(self.tkey(it))
+        for it in self.items:
+            if self.tkey(it) in keys: self.draw_tile(it)
+        self._pump_id = self.after(15, self.pump)
+
+    def layout(self):
+        w = max(self.cv.winfo_width(), CELL_W + 2 * GRID_PAD)
+        self.cols = max(1, (w - 2 * GRID_PAD) // CELL_W); self.gx = max(GRID_PAD, (w - self.cols * CELL_W) // 2); self.pos = {}
+        for n, it in enumerate(self.items):
+            r, c = divmod(n, self.cols); self.pos[it['u']] = (self.gx + c * CELL_W, GRID_PAD + r * CELL_H)
+        rows = -(-len(self.items) // self.cols); self.cv.configure(scrollregion=(0, 0, w, 2 * GRID_PAD + rows * CELL_H))
+
+    def renumber(self):
+        k = 0; self.num = {}
+        for it in self.items:
+            if not it['del']: k += 1; self.num[it['u']] = k
+        kept = k; added = sum(1 for it in self.items if not it['del'] and it['k'] != 'cur'); removed = sum(1 for it in self.items if it['del'] and it['k'] == 'cur')
+        if kept == 0: self.summary.configure(text='Minimal harus tersisa satu halaman.', text_color=T.RED); self.apply_btn.configure(state='disabled'); return
+        parts = [f'{kept} halaman hasil'] + ([f'{added} baru'] if added else []) + ([f'{removed} dihapus'] if removed else [])
+        self.summary.configure(text='  ·  '.join(parts), text_color=T.MUTED); self.apply_btn.configure(state='normal')
+
+    def redraw(self):
+        self.cv.delete('all'); self.layout(); self.renumber()
+        for it in self.items: self.draw_tile(it)
+        if not self._pump_id: self._pump_id = self.after(10, self.pump)
+
+    def refresh_tiles(self):
+        self.renumber()
+        for it in self.items: self.draw_tile(it)
+
+    def draw_tile(self, it):
+        c = self.cv; u = it['u']; c.delete(f't{u}')
+        if u not in self.pos: return
+        x, y = self.pos[u]; tg = ('tile', f't{u}'); iw, ih = CELL_W - 8, CELL_H - 8; sel = u in self.sel; k = it['k']
+        moving = bool(self.drag and self.drag['on'] and u in self.drag['uids']); col = {'cur': COL_CUR, 'ext': COL_EXT, 'blank': COL_BLANK}[k]
+        if sel: c.create_rectangle(x, y, x + iw, y + ih, fill=T.SURFACE_H, outline=T.INK, width=2, tags=tg)
+        cx, cy = x + iw / 2, y + 10 + THUMB_H / 2; ph = None
+        if k == 'blank':
+            s = min(THUMB_W / self.ref.width, THUMB_H / self.ref.height); tw, th = round(self.ref.width * s), round(self.ref.height * s)
+        else:
+            im = self.pil.get(self.tkey(it)); tw, th = im.size if im else (THUMB_W * 3 // 4, THUMB_H)
+            if im and not moving: ph = self.photo(self.tkey(it), it['del'])
+        x0, y0, x1, y1 = cx - tw / 2, cy - th / 2, cx + tw / 2, cy + th / 2
+        if moving: c.create_rectangle(x0, y0, x1, y1, fill=T.SURFACE_H, outline=col, dash=(4, 3), width=2, tags=tg)
+        else:
+            if ph: c.create_image(cx, cy, image=ph, tags=tg)
+            else:
+                c.create_rectangle(x0, y0, x1, y1, fill='#FFFFFF', outline='', tags=tg)
+                c.create_text(cx, cy, text='Kosong' if k == 'blank' else '…', fill=T.MUTED, font=T.font(11 if k == 'blank' else 16), tags=tg)
+            c.create_rectangle(x0, y0, x1, y1, outline=col, width=1 if k == 'cur' else 3, tags=tg)
+            if it['del']: c.create_line(x0, y0, x1, y1, fill=T.RED, width=3, tags=tg); c.create_line(x1, y0, x0, y1, fill=T.RED, width=3, tags=tg)
+            bx, by = x + iw - 14, y + 14
+            c.create_oval(bx - 11, by - 11, bx + 11, by + 11, fill='#FFFFFF', outline=T.LINE, width=1, tags=tg)
+            c.create_text(bx, by, text='↺' if it['del'] else '✕', fill=T.INK if it['del'] else T.RED, font=T.font(10, 'bold'), tags=tg)
+        if it['del']: lab, lc = 'Dihapus', T.RED
+        else: lab, lc = str(self.num.get(u, '')), T.INK
+        c.create_text(cx, y + 10 + THUMB_H + 15, text=lab, fill=lc, font=T.font(12, 'bold'), tags=tg)
+        nm = self.names.get(it.get('d'), 'PDF'); nm = nm if len(nm) <= 15 else nm[:14] + '…'
+        sub = {'cur': f"Asli · hal. {it['i'] + 1}", 'ext': f"{nm} · hal. {it['i'] + 1}", 'blank': 'Halaman kosong'}[k]
+        c.create_text(cx, y + 10 + THUMB_H + 34, text=sub, fill=T.MUTED if k == 'cur' else col, font=T.font(10), tags=tg)
+
+    def on_cfg(self, e):
+        if e.width == self._cw: return
+        self._cw = e.width
+        if self._cfg_id: self.after_cancel(self._cfg_id)
+        self._cfg_id = self.after(80, self._relayout)
+
+    def _relayout(self): self._cfg_id = None; self.redraw()
+
+    def scroll_to(self, it):
+        if it['u'] not in self.pos: return
+        try: H = float(str(self.cv.cget('scrollregion')).split()[3])
+        except (ValueError, IndexError): return
+        y = self.pos[it['u']][1]; top = self.cv.canvasy(0); ch = self.cv.winfo_height()
+        if y - 8 < top or y + CELL_H > top + ch: self.cv.yview_moveto(max(0.0, (y - GRID_PAD) / max(H, 1.0)))
+
+    def scroll_to_first_sel(self):
+        s = [it for it in self.items if it['u'] in self.sel]
+        if s: self.scroll_to(next((it for it in s if it['k'] != 'cur'), s[0]))
+
+    # ── hit-test ──
+    def index_at(self, cx, cy):
+        lx, ly = cx - self.gx, cy - GRID_PAD
+        if lx < 0 or ly < 0: return None
+        c, r = int(lx // CELL_W), int(ly // CELL_H)
+        if c >= self.cols: return None
+        n = r * self.cols + c
+        if n >= len(self.items) or lx - c * CELL_W > CELL_W - 8 or ly - r * CELL_H > CELL_H - 8: return None
+        return n
+
+    def on_x(self, cx, cy, it):
+        x, y = self.pos[it['u']]; return abs(cx - (x + CELL_W - 8 - 14)) <= 13 and abs(cy - (y + 14)) <= 13
+
+    def slot_at(self, cx, cy):
+        n = len(self.items); r = max(0, min(int((cy - GRID_PAD) // CELL_H), (n - 1) // self.cols)); first = r * self.cols; last = min(n, first + self.cols)
+        k = int(math.floor((cx - self.gx) / CELL_W + 0.5)); return first + max(0, min(k, last - first))
+
+    # ── mouse ──
+    def on_press(self, e):
+        self.cv.focus_set(); cx, cy = self.cv.canvasx(e.x), self.cv.canvasy(e.y); n = self.index_at(cx, cy); ctrl, shift = bool(e.state & 0x4), bool(e.state & 0x1)
+        if n is None:
+            if not ctrl: self.sel = set(); self.refresh_tiles()
+            self.drag = None; return
+        it = self.items[n]
+        if self.on_x(cx, cy, it): it['del'] = not it['del']; self.refresh_tiles(); self.drag = None; return
+        was = it['u'] in self.sel
+        if shift and self.anchor is not None:
+            a, b = sorted((self.anchor, n)); self.sel = {x['u'] for x in self.items[a:b + 1]}
+        else:
+            if ctrl: self.sel ^= {it['u']}
+            elif not was: self.sel = {it['u']}
+            self.anchor = n
+        self.drag = {'n': n, 'x0': cx, 'y0': cy, 'on': False, 'uids': None, 'slot': n, 'collapse': was and not ctrl and not shift and len(self.sel) > 1}
+        self.refresh_tiles()
+        if it['u'] not in self.sel: self.drag = None
+
+    def on_move(self, e):
+        d = self.drag
+        if not d: return
+        self._pt = (e.x, e.y); cx, cy = self.cv.canvasx(e.x), self.cv.canvasy(e.y)
+        if not d['on']:
+            if abs(cx - d['x0']) + abs(cy - d['y0']) < 6: return
+            d['on'] = True; d['uids'] = set(self.sel); self.cv.configure(cursor='fleur'); self.refresh_tiles(); self._auto()
+        self.drag_update()
+
+    def drag_update(self):
+        d = self.drag
+        if not d or not d['on']: return
+        c = self.cv; cx, cy = c.canvasx(self._pt[0]), c.canvasy(self._pt[1]); d['slot'] = slot = self.slot_at(cx, cy); c.delete('drag')
+        first = next(it for it in self.items if it['u'] in d['uids']); im = self.pil.get(self.tkey(first)) if first['k'] != 'blank' else None
+        gx, gy = cx + 12, cy + 12
+        if im: c.create_image(gx, gy, image=self.photo(self.tkey(first), False), tags='drag'); w, h = im.size
+        else: w, h = THUMB_W * 3 // 4, THUMB_H; c.create_rectangle(gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2, fill='#FFFFFF', outline='', tags='drag')
+        c.create_rectangle(gx - w / 2, gy - h / 2, gx + w / 2, gy + h / 2, outline=T.RED, width=3, tags='drag')
+        if len(d['uids']) > 1:
+            c.create_oval(gx + w / 2 - 14, gy - h / 2 - 14, gx + w / 2 + 14, gy - h / 2 + 14, fill=T.RED, outline='#FFFFFF', width=2, tags='drag')
+            c.create_text(gx + w / 2, gy - h / 2, text=str(len(d['uids'])), fill='#FFFFFF', font=T.font(11, 'bold'), tags='drag')
+        n = len(self.items); row_last = min(n, (slot // self.cols) * self.cols + self.cols)
+        if slot < row_last: ix, iy = self.pos[self.items[slot]['u']]; ix -= 5
+        else: ix, iy = self.pos[self.items[slot - 1]['u']]; ix += CELL_W - 8 + 4
+        c.create_rectangle(ix - 2, iy, ix + 2, iy + CELL_H - 8, fill=T.RED, outline='', tags='drag')
+        c.create_oval(ix - 6, iy - 4, ix + 6, iy + 8, fill=T.RED, outline='', tags='drag'); c.create_oval(ix - 6, iy + CELL_H - 16, ix + 6, iy + CELL_H - 4, fill=T.RED, outline='', tags='drag')
+
+    def _auto(self):
+        """Gulir otomatis saat menyeret ke tepi atas/bawah daftar."""
+        self._auto_id = None; d = self.drag
+        if not (d and d['on']): return
+        ey, h = self._pt[1], self.cv.winfo_height()
+        if ey < 36: self.cv.yview_scroll(-1, 'units')
+        elif ey > h - 36: self.cv.yview_scroll(1, 'units')
+        self.drag_update(); self._auto_id = self.after(40, self._auto)
+
+    def on_release(self, e):
+        d, self.drag = self.drag, None; self.cv.delete('drag'); self.cv.configure(cursor='')
+        if not d: return
+        if d['on']:
+            idx = {n for n, it in enumerate(self.items) if it['u'] in d['uids']}
+            self.items = [self.items[i] for i in move_block(len(self.items), idx, d['slot'])]; self.redraw(); self.scroll_to_first_sel()
+        elif d['collapse']: self.sel = {self.items[d['n']]['u']}; self.refresh_tiles()
+
+    # ── tombol & keyboard ──
+    def insert_items(self, new):
+        idx = [n for n, it in enumerate(self.items) if it['u'] in self.sel]; at = idx[-1] + 1 if idx else len(self.items)
+        self.items[at:at] = new; self.sel = {it['u'] for it in new}; self.anchor = at; self.redraw(); self.scroll_to(new[0])
+
+    def add_blank(self): self.insert_items([self._mk({'k': 'blank', 'i': 0})])
+
+    def add_pdf(self):
+        p = filedialog.askopenfilename(parent=self, title='Pilih PDF yang disisipkan', filetypes=[('PDF', '*.pdf')])
+        if not p: return
+        d = open_pdf_file(p, self)
+        if d is None: return
+        did = self._next_did; self._next_did += 1; self.sources[did] = d; self.names[did] = Path(p).name
+        self.insert_items([self._mk({'k': 'ext', 'd': did, 'i': i}) for i in range(d.page_count)])
+
+    def toggle_selected(self):
+        t = [it for it in self.items if it['u'] in self.sel]
+        if not t: return
+        to = not all(it['del'] for it in t)
+        for it in t: it['del'] = to
+        self.refresh_tiles()
+
+    def select_all(self): self.sel = {it['u'] for it in self.items}; self.refresh_tiles()
+
+    def move_sel_to(self, slot):
+        idx = {n for n, it in enumerate(self.items) if it['u'] in self.sel}
+        if not idx: return
+        self.items = [self.items[i] for i in move_block(len(self.items), idx, len(self.items) if slot is None else slot)]; self.redraw(); self.scroll_to_first_sel()
+
+    def nudge(self, d):
+        idx = sorted(n for n, it in enumerate(self.items) if it['u'] in self.sel)
+        if not idx or (d < 0 and idx[0] == 0) or (d > 0 and idx[-1] == len(self.items) - 1): return
+        self.items = [self.items[i] for i in move_block(len(self.items), set(idx), idx[0] - 1 if d < 0 else idx[-1] + 2)]; self.redraw(); self.scroll_to_first_sel()
+
+
 # ───────────── Jendela editor ─────────────
 class PDFEditor(ctk.CTkFrame):
     OFF = 24
@@ -201,12 +507,12 @@ class PDFEditor(ctk.CTkFrame):
         for key, fn in (('<Control-z>', self.do_undo), ('<Control-s>', self.save), ('<Prior>', lambda: self.goto(self.pno - 1)), ('<Next>', lambda: self.goto(self.pno + 1))):
             top.bind(key, (lambda f: lambda e: f() if self.winfo_ismapped() and self.doc and not self._typing() else None)(fn), add='+')
         self.canvas.bind('<Configure>', self.on_configure); self.canvas.bind('<Double-Button-1>', self.on_double)
-        for key, fn in (('<Delete>', self.delete_selected), ('<BackSpace>', self.delete_selected),                         ('<Left>', lambda: self.nudge(-1, 0)), ('<Right>', lambda: self.nudge(1, 0)), ('<Up>', lambda: self.nudge(0, -1)), ('<Down>', lambda: self.nudge(0, 1)),
+        for key, fn in (('<Delete>', self.delete_selected), ('<BackSpace>', self.delete_selected), ('<Escape>', lambda: self.select(None)),
+                        ('<Left>', lambda: self.nudge(-1, 0)), ('<Right>', lambda: self.nudge(1, 0)), ('<Up>', lambda: self.nudge(0, -1)), ('<Down>', lambda: self.nudge(0, 1)),
                         ('<Shift-Left>', lambda: self.nudge(-10, 0)), ('<Shift-Right>', lambda: self.nudge(10, 0)), ('<Shift-Up>', lambda: self.nudge(0, -10)), ('<Shift-Down>', lambda: self.nudge(0, 10))):
             top.bind(key, (lambda f: lambda e: f() if self.winfo_ismapped() and self.doc and self.sel is not None and not self._typing() else None)(fn), add='+')
         for key, fn in (('<Control-f>', self.open_search), ('<Control-F>', self.open_search)):
             top.bind(key, (lambda f: lambda e: (f(), 'break')[1] if self.winfo_ismapped() and self.doc else None)(fn), add='+')
-        top.bind('<Escape>', lambda e: self.cancel_action() if self.winfo_ismapped() and self.doc and not self._typing() else None, add='+')
         top.bind('<F3>', lambda e: self.search_next(1) if self.winfo_ismapped() and self.sbar_on else None, add='+')
         top.bind('<Shift-F3>', lambda e: self.search_next(-1) if self.winfo_ismapped() and self.sbar_on else None, add='+')
         self.refresh_tools()
@@ -220,7 +526,6 @@ class PDFEditor(ctk.CTkFrame):
         bar = ctk.CTkFrame(self, fg_color=T.BG, corner_radius=0, height=60); bar.pack(fill='x'); bar.pack_propagate(False)
         T.pill(bar, 'Buka', self.ask_open, 'soft', height=38, width=76).pack(side='left', padx=(20, 6), pady=11)
         T.pill(bar, 'Simpan', self.save, 'primary', height=38, width=92).pack(side='left', padx=6)
-        T.pill(bar, 'Batal', self.cancel_changes, 'soft', height=38, width=68).pack(side='left', padx=6)
         T.pill(bar, '↶', self.do_undo, 'soft', height=38, width=42, size=15).pack(side='left', padx=6)
         T.pill(bar, 'Cari', self.open_search, 'soft', height=38, width=62).pack(side='left', padx=6)
 
@@ -242,8 +547,8 @@ class PDFEditor(ctk.CTkFrame):
         T.pill(pg, '›', lambda: self.goto(self.pno + 1), 'ghost', height=34, width=34, size=15).pack(side='left', padx=(0, 12))
 
         self.menu = tk.Menu(self, tearoff=0, bg=T.BG, fg=T.INK, activebackground=T.SURFACE, activeforeground=T.INK, bd=0, relief='flat', font=(T.FONT, 10))
-        for label, cmd in (('Cari teks…      Ctrl+F', self.open_search), (None, None), ('Putar 90°', self.rotate_page), ('Geser ke depan', lambda: self.move_page(-1)), ('Geser ke belakang', lambda: self.move_page(1)),
-                           (None, None), ('Tambah halaman kosong', self.blank_page), ('Gabung PDF…', self.merge_pdf), ('Ekstrak / pisah halaman…', self.extract_pages), (None, None), ('Hapus halaman', self.delete_page)):
+        for label, cmd in (('Cari teks…      Ctrl+F', self.open_search), (None, None), ('Putar 90°', self.rotate_page), ('Atur / susun halaman…', self.arrange_pages), ('Geser ke depan', lambda: self.move_page(-1)), ('Geser ke belakang', lambda: self.move_page(1)),
+                           (None, None), ('Tambah halaman kosong…', self.blank_page), ('Gabung PDF…', self.merge_pdf), ('Ekstrak / pisah halaman…', self.extract_pages), (None, None), ('Hapus halaman…', self.delete_page)):
             if label is None: self.menu.add_separator()
             else: self.menu.add_command(label=label, command=cmd)
 
@@ -257,7 +562,7 @@ class PDFEditor(ctk.CTkFrame):
         T.pill(sg, '‹', lambda: self.search_next(-1), 'ghost', height=34, width=34, size=15).pack(side='left')
         T.pill(sg, '›', lambda: self.search_next(1), 'ghost', height=34, width=34, size=15).pack(side='left', padx=(0, 12))
         T.pill(self.sbar, '✕', self.close_search, 'ghost', height=34, width=34).pack(side='left', padx=8)
-        self.search_entry.bind('<Return>', lambda e: self.search_next(1)); self.search_entry.bind('<Shift-Return>', lambda e: self.search_next(-1)); self.search_entry.bind('<Escape>', lambda e: (self.close_search(), 'break')[1])  # 'break': jangan diteruskan ke Esc global
+        self.search_entry.bind('<Return>', lambda e: self.search_next(1)); self.search_entry.bind('<Shift-Return>', lambda e: self.search_next(-1)); self.search_entry.bind('<Escape>', lambda e: self.close_search())
         self.query_var.trace_add('write', self._query_changed)
 
         self.area = area = tk.Frame(self, bg=T.SURFACE); area.pack(fill='both', expand=True)
@@ -368,7 +673,7 @@ class PDFEditor(ctk.CTkFrame):
         except Exception as e: messagebox.showerror('Gagal menyimpan', str(e), parent=self); return False
         self.path, self.dirty = p, False; self.set_title(Path(p).name); self.set_status(f'Tersimpan: {Path(p).name}'); return True
 
-    def set_title(self, name=''): self.winfo_toplevel().title('Kompres?' + (f'  —  {name}' if name else ''))
+    def set_title(self, name=''): self.winfo_toplevel().title('Document Image Compressor' + (f'  —  {name}' if name else ''))
 
     def open_checked(self, path):
         if self.confirm_discard(): self.open_pdf(path)
@@ -471,13 +776,6 @@ class PDFEditor(ctk.CTkFrame):
         p = self.doc[self.pno] if self.doc else None
         if p: self.mutate(lambda: p.set_rotation((p.rotation + 90) % 360), 'Halaman diputar.', True); self.fit_width()
 
-    def delete_page(self):
-        if not self.doc: return
-        if self.doc.page_count <= 1: messagebox.showinfo('Info', 'Tidak bisa menghapus halaman terakhir.', parent=self); return
-        if messagebox.askyesno('Hapus halaman', f'Hapus halaman {self.pno + 1}?', parent=self):
-            n = self.pno
-            if self.mutate(lambda: self.doc.delete_page(n), 'Halaman dihapus.', True): self.goto(min(n, self.doc.page_count - 1))
-
     def move_page(self, d):
         if not self.doc: return
         n, c = self.pno, self.doc.page_count; t = n + d
@@ -485,44 +783,60 @@ class PDFEditor(ctk.CTkFrame):
         to = t if d < 0 else (t + 1 if t + 1 < c else -1)
         if self.mutate(lambda: self.doc.move_page(n, to), 'Halaman dipindah.', True): self.goto(t)
 
+    ARR_INTRO = ('Seret halaman ke posisi yang diinginkan (garis merah = tempat jatuhnya). Klik untuk memilih, Ctrl/Shift+klik untuk memilih banyak lalu seret bersama-sama. '
+                 'Klik ✕ pada halaman untuk menghapusnya. Bingkai merah/biru = halaman baru. Dokumen tidak berubah sampai Anda menekan Terapkan.')
+
+    def cur_items(self): return [{'k': 'cur', 'i': i} for i in range(self.doc.page_count)]
+
+    def open_arranger(self, title, items, sources=None, names=None):
+        """Dialog susun halaman (urutan, sisip, hapus) lalu terapkan hasilnya sebagai satu langkah undo. Dipakai oleh Atur, Gabung PDF, Tambah kosong, dan Hapus."""
+        if not self.doc: return
+        sources = {} if sources is None else sources; names = {} if names is None else names
+        n, pno = self.doc.page_count, self.pno; ref = fitz.Rect(self.doc[pno].rect)
+        snap = fitz.open(stream=self.export_bytes(), filetype='pdf') if self.objs else self.doc  # miniatur ikut menampilkan teks/gambar yang belum disimpan
+        try:
+            try: final = PageArranger(self, snap, title, self.ARR_INTRO, ref, items, sources, names).run()
+            finally:
+                if snap is not self.doc: snap.close()
+            if final is None: return
+            if [(it['k'], it['i']) for it in final] == [('cur', i) for i in range(n)]: self.set_status('Tidak ada perubahan.'); return
+            added = sum(1 for it in final if it['k'] != 'cur'); removed = n - sum(1 for it in final if it['k'] == 'cur')
+            msg = ', '.join(([f'{added} halaman ditambahkan'] if added else []) + ([f'{removed} halaman dihapus'] if removed else []) or ['Urutan halaman diubah']) + '.'
+            focus = next((i for i, it in enumerate(final) if it['k'] != 'cur'), next((i for i, it in enumerate(final) if it['i'] == pno), 0))
+            def go():
+                base = {}
+                for it in final:  # PDF sumber dimasukkan sekali di akhir dokumen, lalu semua halaman disusun dengan select()
+                    if it['k'] == 'ext' and it['d'] not in base: base[it['d']] = self.doc.page_count; self.doc.insert_pdf(sources[it['d']])
+                order = []
+                for it in final:
+                    if it['k'] == 'cur': order.append(it['i'])
+                    elif it['k'] == 'ext': order.append(base[it['d']] + it['i'])
+                    else: self.doc.new_page(-1, width=ref.width, height=ref.height); order.append(self.doc.page_count - 1)
+                self.doc.select(order)
+            if self.mutate(go, msg, True): self.goto(focus)
+        finally:
+            for d in sources.values(): d.close()
+
+    def arrange_pages(self):
+        if not self.doc: return
+        items = self.cur_items(); items[self.pno]['sel'] = True; self.open_arranger('Atur halaman', items)
+
+    def delete_page(self):
+        if not self.doc: return
+        items = self.cur_items(); items[self.pno].update(sel=True, **{'del': True}); self.open_arranger('Hapus halaman', items)
+
     def blank_page(self):
         if not self.doc: return
-        r = self.doc[self.pno].rect; n = self.pno + 1
-        if self.mutate(lambda: self.doc.new_page(pno=n, width=r.width, height=r.height), 'Halaman kosong ditambahkan.', True): self.goto(n)
+        n = self.pno + 1; cur = self.cur_items(); self.open_arranger('Tambah halaman kosong', cur[:n] + [{'k': 'blank', 'i': 0}] + cur[n:])
 
     def merge_pdf(self):
         if not self.doc: return
-        p = filedialog.askopenfilename(parent=self, title='PDF yang disisipkan setelah halaman ini', filetypes=[('PDF', '*.pdf')])
+        p = filedialog.askopenfilename(parent=self, title='Pilih PDF yang ingin digabung', filetypes=[('PDF', '*.pdf')])
         if not p: return
-        n = self.pno + 1
-        def go():
-            other = fitz.open(stream=Path(p).read_bytes(), filetype='pdf'); self.doc.insert_pdf(other, start_at=n); other.close()
-        if self.mutate(go, 'PDF digabung.', True): self.goto(n)
-
-    # ── Batal ──
-    def cancel_changes(self):
-        """Tombol Batal: buang semua perubahan yang belum disimpan dan kembali ke isi file terakhir."""
-        if not self.doc: return
-        if not (self.dirty or self.objs): self.set_status('Tidak ada perubahan untuk dibatalkan.'); return
-        if not messagebox.askyesno('Batalkan perubahan', 'Buang semua perubahan yang belum disimpan dan kembali ke isi file terakhir?', parent=self): return
-        pno, zoom, path = self.pno, self.zoom, self.path
-        self.open_pdf(path)
-        if not self.doc or self.path != path: return
-        self.zoom = zoom; self.goto(min(pno, self.doc.page_count - 1)); self.set_status('Perubahan dibatalkan.')
-
-    def cancel_action(self):
-        """Esc: batalkan geseran/gambar yang sedang berjalan; jika tidak ada, lepas pilihan objek; jika tidak ada juga, kembali ke alat Edit."""
-        d = self.drag
-        if d:
-            self.drag = None; self.canvas.delete('tmp'); o = d.get('o')
-            if d['mode'] == 'move' and d['moved']: o['x'], o['y'] = d['ox'], d['oy']
-            elif d['mode'] == 'resize' and d['moved']:
-                if o['type'] == 'text': o['size'] = d['size0']; self.size_var.set(f"{d['size0']:g}")
-                else: o['w'], o['h'] = d['w0'], d['h0']
-            if d['mode'] in ('move', 'resize') and d['moved'] and self.undo: self.undo.pop()  # buang langkah undo yang dibuat saat mulai menggeser
-            self.draw_objs(); self.set_status('Dibatalkan.')
-        elif self.sel is not None: self.select(None)
-        elif self.tool.get() != 'edit': self.select_tool('edit')
+        other = open_pdf_file(p, self)
+        if other is None: return
+        n = self.pno + 1; cur = self.cur_items()
+        self.open_arranger('Gabung PDF', cur[:n] + [{'k': 'ext', 'd': 0, 'i': i} for i in range(other.page_count)] + cur[n:], {0: other}, {0: Path(p).name})
 
     # ── Pencarian teks (Ctrl+F) ──
     def open_search(self):
