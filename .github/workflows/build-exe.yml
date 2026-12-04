@@ -1,9 +1,12 @@
 name: Build Windows EXE
 
+# Cara menjalankan:
+#  - Uji coba   : tab Actions > "Build Windows EXE" > Run workflow  (hasil ada di Artifacts)
+#  - Rilis resmi: buat Release baru dengan tag v* (mis. v8.3)  ->  zip otomatis terlampir di halaman Release
 on:
   workflow_dispatch:
-  release:
-    types: [published]
+  push:
+    tags: ['v*']
 
 permissions:
   contents: write
@@ -22,7 +25,7 @@ jobs:
         run: pip install -r requirements.txt pyinstaller
 
       - name: Bangun EXE
-        run: pyinstaller --noconfirm --clean --windowed --name DocumentImageCompressor --collect-all customtkinter --collect-all pymupdf --collect-all tkinterdnd2 --hidden-import pdf_editor --hidden-import theme Document_Image_Compressor.pyw
+        run: pyinstaller --noconfirm --clean --windowed --name DocumentImageCompressor --icon Kompresor.ico --add-data "Kompresor.ico;." --add-data "logo_push.png;." --collect-all customtkinter --collect-all pymupdf --collect-all tkinterdnd2 --hidden-import pdf_editor --hidden-import theme Document_Image_Compressor.pyw
 
       - name: Pastikan EXE terbentuk
         run: |
@@ -37,7 +40,11 @@ jobs:
           path: DocumentImageCompressor_portable.zip
 
       - name: Lampirkan ke Release
-        if: github.event_name == 'release'
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: DocumentImageCompressor_portable.zip
+          generate_release_notes: true
+          body: |
+            **Cara pakai (tanpa Python):** unduh `DocumentImageCompressor_portable.zip` di bagian Assets di bawah, ekstrak, lalu jalankan `DocumentImageCompressor.exe`.
+            Jika Windows menampilkan peringatan SmartScreen: *More info* -> *Run anyway*.
