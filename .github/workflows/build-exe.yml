@@ -25,7 +25,7 @@ jobs:
         run: pip install -r requirements.txt pyinstaller
 
       - name: Bangun EXE
-        run: pyinstaller --noconfirm --clean --windowed --name DocumentImageCompressor --icon Kompresor.ico --add-data "Kompresor.ico;." --add-data "logo_push.png;." --collect-all customtkinter --collect-all pymupdf --collect-all tkinterdnd2 --hidden-import pdf_editor --hidden-import theme Document_Image_Compressor.pyw
+        run: pyinstaller --noconfirm --clean --windowed --name DocumentImageCompressor --icon Kompresor.ico --add-data "Kompresor.ico;." --add-data "logo_push.png;." --collect-all customtkinter --collect-all pymupdf --collect-all tkinterdnd2 --exclude-module numpy --exclude-module scipy --exclude-module pandas --exclude-module matplotlib --exclude-module tensorflow --exclude-module torch --exclude-module onnxruntime --exclude-module IPython --exclude-module pytest --exclude-module unittest --exclude-module pydoc --exclude-module sqlite3 --exclude-module lib2to3 --hidden-import pdf_editor --hidden-import theme Document_Image_Compressor.pyw
 
       - name: Pastikan EXE terbentuk
         run: |
