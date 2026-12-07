@@ -20,11 +20,11 @@ Cara 2 (tanpa Python, lewat GitHub): upload isi folder ini ke repo (folder .gith
                  Zip otomatis terlampir di halaman Release itu.
 
 D. KOMPRES
-Pilih kartu: Ringan | Seimbang | Maksimal | Target (isi ukuran akhir MB; untuk banyak file berlaku per file).
+Pilih kartu: Meh | Hihu | Josjis | Karepe dewe (isi ukuran akhir MB; untuk banyak file berlaku per file).
 Angka pada kartu = perkiraan ukuran hasil. Hasil disimpan dengan akhiran _compressed di folder asal;
 ubah lewat "Ubah" (satu file) atau "Ubah folder" (banyak file). Ada tombol Batal, dan konfirmasi sebelum menimpa.
 Jika hasil tidak lebih kecil dari aslinya, file tidak disimpan.
-PDF: gambar dibatasi resolusinya (Ringan 220 dpi, Seimbang 150, Maksimal 110) dan disimpan sebagai JPEG.
+PDF: gambar dibatasi resolusinya (Meh 220 dpi, Hihu 150, Josjis 110) dan disimpan sebagai JPEG.
      Yang dikompres: gambar JPEG dan PNG/Flate (transparansi tetap utuh). Dilewati demi keamanan:
      JPEG CMYK, gambar scan 1-bit, dan gambar bertopeng. PDF berpassword harus dibuka kuncinya dulu.
 Pengaturan terakhir (kartu terpilih, target MB, folder) diingat di file .document_image_compressor.json di folder user.
@@ -48,8 +48,16 @@ dobel-klik = 1x / 2.5x, tombol panah kiri-kanan = halaman lain, Esc = keluar.
 
 G. GABUNG PDF DARI EXPLORER
 Pilih 2 PDF atau lebih > klik kanan > (Windows 11: Tampilkan opsi lainnya) > "Gabung PDF lalu kompres".
-Menu dipasang lewat tombol "Menu klik kanan" di kanan atas (aplikasi juga menawarkannya sekali saat pertama dibuka).
+Menu dipasang lewat menu ⚙ (gear) di kanan atas (aplikasi juga menawarkannya sekali saat pertama dibuka).
 Alternatif tanpa menu: seret 2+ PDF ke jendela aplikasi ("Gabung?" / "Eh salah"), atau seret 1 PDF ke Editor yang
 dokumennya belum disimpan: "Jadi disimpan gak?" / "Mo gabung?" / "Buang aja".
 
 Ikon aplikasi: Kompresor.ico. Gambar header: logo_push.png (keduanya harus ada di folder yang sama dengan skrip saat membangun EXE).
+
+BARU (editor PDF)
+- Mode gelap/terang: tombol ☾/☀ di kanan atas (diingat).
+- Menu ⚙: operasi halaman + pasang menu klik kanan Explorer.
+- Pencarian & Putar selalu di bar atas; zoom dan nomor halaman di kanan bawah.
+- Penghapus: seret seperti penghapus pensil, hanya yang tersapu kursor yang hilang (ukuran kuas bisa diatur).
+- Teks: pilih font (daftar font komputer), B/I, warna + Pipet. "Ikuti dokumen" meniru font/ukuran/warna teks terdekat.
+- Edit teks otomatis memakai font & warna asli dokumen bila tersedia.

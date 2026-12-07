@@ -3,6 +3,7 @@
 import os, sys, shutil, tempfile, threading, queue, zipfile, io, math, json, socket, time
 from pathlib import Path
 import customtkinter as ctk
+import tkinter as tk
 from tkinter import filedialog, messagebox
 from PIL import Image, ImageFile
 try:
@@ -15,6 +16,11 @@ try:
 except Exception:
     DND_OK = False; _DndBase = object
 import theme as T
+try:   # CustomTkinter mengecek mode tampilan tiap 30 ms & DPI tiap 100 ms; di sini cukup jarang supaya CPU idle hampir nol
+    from customtkinter.windows.widgets.appearance_mode.appearance_mode_tracker import AppearanceModeTracker
+    from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
+    AppearanceModeTracker.update_loop_interval = 1000; ScalingTracker.update_loop_interval = 500
+except Exception: pass
 from pdf_editor import PDFEditor, ask_choice, combine_pdfs, unique_path, natural_key
 ImageFile.LOAD_TRUNCATED_IMAGES = False
 
@@ -26,9 +32,9 @@ MEDIA_MARKERS = ('/media/', '/pictures/')
 
 # Profiles are deliberately conservative: native document text is not rasterized.
 PRESETS = {
-    'Ringan':   {'quality': 92, 'scale': 1.00, 'dpi': 220, 'desc': 'Kualitas gambar paling dekat ke asli'},
-    'Seimbang': {'quality': 84, 'scale': 0.96, 'dpi': 150, 'desc': 'Hemat ruang, detail tetap terjaga'},
-    'Maksimal': {'quality': 76, 'scale': 0.90, 'dpi': 110, 'desc': 'Ukuran sekecil mungkin, teks tetap utuh'},
+    'Meh':      {'quality': 92, 'scale': 1.00, 'dpi': 220, 'desc': 'Kualitas gambar paling dekat ke asli'},
+    'Hihu':     {'quality': 84, 'scale': 0.96, 'dpi': 150, 'desc': 'Hemat ruang, detail tetap terjaga'},
+    'Josjis':   {'quality': 76, 'scale': 0.90, 'dpi': 110, 'desc': 'Ukuran sekecil mungkin, teks tetap utuh'},
 }
 
 
@@ -355,18 +361,19 @@ class App(ctk.CTk, _DndBase):
         if DND_OK:
             try: self.TkdndVersion = TkinterDnD._require(self)
             except Exception: globals()['DND_OK'] = False
-        ctk.set_appearance_mode('light'); ctk.set_default_color_theme('green')
+        ctk.set_default_color_theme('green')
         self.title('Document Image Compressor'); self.geometry('1100x820'); self.minsize(940, 700); self.configure(fg_color=T.BG); T.set_icon(self)
         self.events = queue.Queue(); self.busy = False; self.estimate_token = 0; self.page_key = 'compress'; self.last_dst = ''
         self.files = []; self.out_dir = ''; self.cancel_ev = threading.Event(); self.output_var = ctk.StringVar()
         try: st = json.loads(SETTINGS_PATH.read_text(encoding='utf-8'))
         except Exception: st = {}
-        self.last_dir = st.get('last_dir', '') if os.path.isdir(st.get('last_dir', '')) else ''; self.choice = 'Seimbang'; self.ctx_asked = bool(st.get('ctx_asked'))
+        self.theme_mode = T.set_mode('dark' if st.get('mode') == 'dark' else 'light')
+        self.last_dir = st.get('last_dir', '') if os.path.isdir(st.get('last_dir', '')) else ''; self.choice = 'Hihu'; self.ctx_asked = bool(st.get('ctx_asked'))
         self.target_var = ctk.StringVar(value=str(st.get('target', '78')))
-        self.mode_var = ctk.StringVar(value='preset'); self.preset_var = ctk.StringVar(value='Seimbang')
+        self.mode_var = ctk.StringVar(value='preset'); self.preset_var = ctk.StringVar(value='Hihu')
         self.est_labels = {}; self.cards = {}; self.pend_files = []; self.pend_mode = 'open'; self.flush_id = None; self.flush_retry = False
-        self._build(); self.show_page('compress'); self.select(st.get('choice') if st.get('choice') in (*PRESETS, 'Target') else 'Seimbang'); self.refresh_start()
-        self.after(100, self.poll); self.protocol('WM_DELETE_WINDOW', self.on_close); self.after(400, self.setup_dnd); self.after(1200, self.ctx_startup)
+        self._build(); self.show_page('compress'); self.select(self._migrate(st.get('choice'))); self.refresh_start()
+        self.after(200, self.poll); self.protocol('WM_DELETE_WINDOW', self.on_close); self.after(400, self.setup_dnd); self.after(1200, self.ctx_startup)
 
     # ── Kerangka: nav atas + dua halaman ──
     def _build(self):
@@ -380,7 +387,8 @@ class App(ctk.CTk, _DndBase):
         for key, label in (('compress', 'Kompres'), ('editor', 'Editor PDF')):
             b = ctk.CTkButton(seg, text=label, width=112, height=38, corner_radius=19, font=T.font(13, 'bold'), command=lambda k=key: self.show_page(k))
             b.pack(side='left', padx=(14, 4) if key == 'compress' else (4, 14), pady=4); self.nav_btns[key] = b
-        if os.name == 'nt': T.pill(nav, 'Menu klik kanan', self.open_ctx_dialog, 'ghost', height=34, width=128, size=11).pack(side='right', padx=(0, 24))
+        self.gear_btn = T.pill(nav, '⚙', self.gear_menu, 'soft', height=40, width=44, size=17); self.gear_btn.pack(side='right', padx=(6, 24))
+        self.mode_btn = T.pill(nav, '☀' if self.theme_mode == 'dark' else '☾', self.toggle_mode, 'soft', height=40, width=44, size=16); self.mode_btn.pack(side='right')
         ctk.CTkFrame(self, height=1, fg_color=T.LINE, corner_radius=0).pack(fill='x')
         foot = ctk.CTkFrame(self, fg_color=T.BG, corner_radius=0, height=30); foot.pack(side='bottom', fill='x'); foot.pack_propagate(False)   # footer (dipasang sebelum body supaya selalu di dasar jendela)
         ctk.CTkFrame(foot, height=1, fg_color=T.LINE, corner_radius=0).pack(fill='x', side='top')
@@ -390,13 +398,30 @@ class App(ctk.CTk, _DndBase):
         self.compress_page = ctk.CTkFrame(self.body, fg_color=T.BG, corner_radius=0)
         self._build_compress(self.compress_page)
 
+    def gear_menu(self):
+        ed = self.editor; m = tk.Menu(self, tearoff=0, bg=T.c(T.BG), fg=T.c(T.INK), activebackground=T.c(T.SURFACE_H), activeforeground=T.c(T.INK), bd=0, relief='flat', font=(T.FONT, 10))
+        usable = self.page_key == 'editor' and ed.doc is not None
+        for label, cmd in ed.menu_items():
+            if label is None: m.add_separator()
+            else: m.add_command(label=label, command=cmd, state='normal' if usable else 'disabled')
+        if os.name == 'nt':
+            m.add_separator(); m.add_command(label='Menu klik kanan Explorer…', command=self.open_ctx_dialog)
+        b = self.gear_btn
+        try: m.tk_popup(b.winfo_rootx() - 150, b.winfo_rooty() + b.winfo_height() + 4)
+        finally: m.grab_release()
+
+    def toggle_mode(self):
+        self.theme_mode = T.set_mode('light' if self.theme_mode == 'dark' else 'dark')
+        self.mode_btn.configure(text='☀' if self.theme_mode == 'dark' else '☾')
+        self.configure(fg_color=T.BG); self.editor.retheme(); self.save_settings()
+
     def show_page(self, key):
         self.page_key = key
         (self.compress_page if key == 'editor' else self.editor).pack_forget()
         (self.editor if key == 'editor' else self.compress_page).pack(fill='both', expand=True)
         for k, b in self.nav_btns.items():
             on = k == key
-            b.configure(fg_color=T.INK if on else 'transparent', hover_color=T.INK if on else T.SURFACE_H, text_color='#FFFFFF' if on else T.INK)
+            b.configure(fg_color=T.INK if on else 'transparent', hover_color=T.INK if on else T.SURFACE_H, text_color=T.ONINK if on else T.INK)
 
     # ── Halaman Kompres ──
     def _build_compress(self, page):
@@ -415,13 +440,13 @@ class App(ctk.CTk, _DndBase):
         T.pill(self.zone_empty, 'Pilih file', self.pick_input, 'dark', height=42, width=140, size=13).pack(pady=(16, 0))
 
         self.zone_file = ctk.CTkFrame(self.zone, fg_color='transparent')
-        ebox = ctk.CTkFrame(self.zone_file, width=64, height=64, corner_radius=18, fg_color='#FFFFFF'); ebox.pack(side='left')
+        ebox = ctk.CTkFrame(self.zone_file, width=64, height=64, corner_radius=18, fg_color=T.BG); ebox.pack(side='left')
         self.ext_lbl = ctk.CTkLabel(ebox, text='', font=T.font(14, 'bold'), text_color=T.RED); self.ext_lbl.place(relx=.5, rely=.5, anchor='center')
         info = ctk.CTkFrame(self.zone_file, fg_color='transparent'); info.pack(side='left', padx=16)
         self.name_lbl = ctk.CTkLabel(info, text='', font=T.font(16, 'bold'), text_color=T.INK, anchor='w'); self.name_lbl.pack(anchor='w')
         self.size_lbl = ctk.CTkLabel(info, text='', font=T.font(12), text_color=T.MUTED, anchor='w'); self.size_lbl.pack(anchor='w')
         btns = ctk.CTkFrame(self.zone_file, fg_color='transparent'); btns.pack(side='right')
-        self.edit_btn = T.pill(btns, 'Buka di Editor', self.open_editor, 'soft', height=38, width=130, fg_color='#FFFFFF')
+        self.edit_btn = T.pill(btns, 'Buka di Editor', self.open_editor, 'soft', height=38, width=130, fg_color=T.BG)
         self.replace_btn = T.pill(btns, 'Ganti', self.pick_input, 'dark', height=38, width=84); self.replace_btn.pack(side='left', padx=4)
         T.pill(btns, '✕', self.clear_input, 'ghost', height=38, width=38).pack(side='left')
         self.show_zone(False)
@@ -440,14 +465,14 @@ class App(ctk.CTk, _DndBase):
             ctk.CTkLabel(card, text='Perkiraan hasil', font=T.font(10), text_color=T.MUTED, anchor='w').pack(side='bottom', anchor='w', padx=18)
             self.est_labels[name] = lbl
             self._bind_select(card, name)
-        card = self._card(grid, 3, 'Target')
-        ctk.CTkLabel(card, text='Target', font=T.font(17, 'bold'), text_color=T.INK, anchor='w').pack(anchor='w', padx=18, pady=(16, 2))
+        card = self._card(grid, 3, 'Karepe dewe')
+        ctk.CTkLabel(card, text='Karepe dewe', font=T.font(17, 'bold'), text_color=T.INK, anchor='w').pack(anchor='w', padx=18, pady=(16, 2))
         self.target_desc = ctk.CTkLabel(card, text='Kejar ukuran akhir tertentu', font=T.font(11), text_color=T.MUTED, wraplength=150, justify='left', anchor='w'); self.target_desc.pack(anchor='w', padx=18)
         line = ctk.CTkFrame(card, fg_color='transparent'); line.pack(side='bottom', anchor='w', padx=18, pady=(0, 14))
-        self.target_entry = ctk.CTkEntry(line, textvariable=self.target_var, width=84, height=38, corner_radius=19, border_color=T.LINE, fg_color='#FFFFFF', justify='center', font=T.font(15, 'bold'))
+        self.target_entry = ctk.CTkEntry(line, textvariable=self.target_var, width=84, height=38, corner_radius=19, border_color=T.LINE, fg_color=T.BG, justify='center', font=T.font(15, 'bold'))
         self.target_entry.pack(side='left')
         ctk.CTkLabel(line, text='MB', font=T.font(13, 'bold'), text_color=T.INK).pack(side='left', padx=8)
-        self._bind_select(card, 'Target')
+        self._bind_select(card, 'Karepe dewe')
 
         # Aksi
         actions = ctk.CTkFrame(col, fg_color='transparent'); actions.pack(fill='x', pady=(24, 0))
@@ -478,13 +503,18 @@ class App(ctk.CTk, _DndBase):
         except Exception: pass
         for c in w.winfo_children(): self._bind_select(c, name)
 
+    @staticmethod
+    def _migrate(name):
+        name = {'Ringan': 'Meh', 'Seimbang': 'Hihu', 'Maksimal': 'Josjis', 'Target': 'Karepe dewe'}.get(name, name)
+        return name if name in (*PRESETS, 'Karepe dewe') else 'Hihu'
+
     def save_settings(self):
-        try: SETTINGS_PATH.write_text(json.dumps({'choice': self.choice, 'target': self.target_var.get(), 'last_dir': self.last_dir, 'ctx_asked': self.ctx_asked}), encoding='utf-8')
+        try: SETTINGS_PATH.write_text(json.dumps({'choice': self.choice, 'target': self.target_var.get(), 'last_dir': self.last_dir, 'ctx_asked': self.ctx_asked, 'mode': self.theme_mode}), encoding='utf-8')
         except Exception: pass
 
     def select(self, name):
         self.choice = name
-        if name == 'Target': self.mode_var.set('target')
+        if name == 'Karepe dewe': self.mode_var.set('target')
         else: self.mode_var.set('preset'); self.preset_var.set(name)
         for n, card in self.cards.items():
             on = n == name
@@ -501,7 +531,7 @@ class App(ctk.CTk, _DndBase):
         n = len(self.files)
         if self.busy:
             cancelling = self.cancel_ev.is_set()
-            self.start_btn.configure(state='disabled' if cancelling else 'normal', fg_color=T.INK, hover_color='#333333', text='Membatalkan…' if cancelling else 'Batalkan')
+            self.start_btn.configure(state='disabled' if cancelling else 'normal', fg_color=T.INK, hover_color=T.INK_H, text_color=T.ONINK, text='Membatalkan…' if cancelling else 'Batalkan')
         else:
             self.start_btn.configure(state='normal' if n else 'disabled', fg_color=T.RED if n else T.DISABLED_BG, hover_color=T.RED_H,
                                      text=f'Kompres {n} file' if n > 1 else 'Kompres dokumen')
@@ -809,7 +839,7 @@ class App(ctk.CTk, _DndBase):
                     if item[1]: self.show_result(item[1], cancelled=True)
                     else: self.status.configure(text='Dibatalkan.')
         except queue.Empty: pass
-        self.after(100, self.poll)
+        self.after(200, self.poll)
 
 
 if __name__ == '__main__':

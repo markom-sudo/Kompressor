@@ -66,9 +66,123 @@ def pick_font(name, flags):
 def rgb(c): return (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
 
 
-def put_text(page, xy, text, size, color, font='helv', ttf=None):
+_SYSFONTS = None
+
+
+def system_fonts():
+    """{family: {(bold, ital): path}} dari font terpasang (Windows: registry; lainnya: fc-list). Dipindai sekali, saat pertama dibutuhkan."""
+    global _SYSFONTS
+    if _SYSFONTS is not None: return _SYSFONTS
+    fams = {}
+
+    prio = {}
+
+    def add(family, style, path):
+        st = style.lower(); b = 'bold' in st or 'black' in st or 'heavy' in st; i = 'italic' in st or 'oblique' in st
+        pr = 1 if any(w in st for w in ('light', 'thin', 'condensed', 'narrow', 'semi', 'medium', 'extra', 'demi')) else 0
+        k = (family.strip(), (b, i))
+        if k not in prio or pr < prio[k]: prio[k] = pr; fams.setdefault(k[0], {})[k[1]] = path
+    try:
+        if os.name == 'nt':
+            import winreg
+            win = os.path.join(os.environ.get('WINDIR', 'C:/Windows'), 'Fonts')
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try: k = winreg.OpenKey(root, r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts')
+                except OSError: continue
+                with k:
+                    for n in range(winreg.QueryInfoKey(k)[1]):
+                        name, val, _ = winreg.EnumValue(k, n); path = val if os.path.isabs(val) else os.path.join(win, val)
+                        if not path.lower().endswith(('.ttf', '.otf')): continue
+                        name = re.sub(r'\s*\((TrueType|OpenType)\)\s*$', '', name); fam = name; style = ''
+                        for w in ('Bold Italic', 'Bold Oblique', 'Bold', 'Italic', 'Oblique', 'Regular'):
+                            if fam.endswith(' ' + w): fam = fam[:-len(w) - 1]; style = w; break
+                        add(fam, style, path)
+        else:
+            import subprocess
+            out = subprocess.run(['fc-list', '-f', '%{file}|%{family[0]}|%{style[0]}\\n'], capture_output=True, text=True, timeout=15).stdout
+            for ln in out.splitlines():
+                f, _, rest = ln.partition('|'); fam, _, st = rest.partition('|')
+                if f.lower().endswith(('.ttf', '.otf')) and fam: add(fam, st, f)
+    except Exception: pass
+    _SYSFONTS = {f: d for f, d in fams.items() if (False, False) in d or d}
+    return _SYSFONTS
+
+
+def sys_font_file(family, bold=False, ital=False):
+    d = system_fonts().get(family)
+    if not d: return None
+    return d.get((bool(bold), bool(ital))) or d.get((bool(bold), False)) or d.get((False, bool(ital))) or d.get((False, False)) or next(iter(d.values()))
+
+
+def match_family(span_font):
+    """Nama font dalam PDF (mis. 'ABCDEF+Calibri-Bold') -> nama keluarga font sistem yang cocok, atau None."""
+    n = re.sub(r'^[A-Z]{6}\+', '', span_font or ''); n = re.split(r'[-,]', n)[0]
+    key = re.sub(r'[^a-z0-9]', '', n.lower())
+    if not key: return None
+    fams = system_fonts()
+    for f in fams:
+        if re.sub(r'[^a-z0-9]', '', f.lower()) == key: return f
+    for f in fams:
+        k = re.sub(r'[^a-z0-9]', '', f.lower())
+        if k and (k.startswith(key) or key.startswith(k)) and abs(len(k) - len(key)) <= 6: return f
+    return None
+
+
+def resolve_doc_font(doc, page, span, text):
+    """Pilih font untuk menulis ulang teks agar sama dengan dokumen: (fontname, file, buffer). Urutan: font sistem bernama sama ->
+    font yang tertanam di PDF (bila memuat semua huruf baru) -> padanan Arial/Times/Courier."""
+    fam, bold, ital = font_style(span['font'], span['flags']); name = span['font']
+    f = match_family(name)
+    if f:
+        p = sys_font_file(f, bold, ital)
+        if p:
+            try:
+                ft = fitz.Font(fontfile=p)
+                if all(ft.has_glyph(ord(c)) for c in text if not c.isspace()): return None, p, None
+            except Exception: pass
+    try:
+        base = re.sub(r'^[A-Z]{6}\+', '', name)
+        for x in page.get_fonts(full=True):
+            if x[3].endswith(base) and x[0]:
+                _, _, _, buf = doc.extract_font(x[0])
+                if buf:
+                    ft = fitz.Font(fontbuffer=buf)
+                    if all(ft.has_glyph(ord(c)) for c in text if not c.isspace()): return None, None, buf
+                break
+    except Exception: pass
+    use_arial = UNI_FONT and (fam == 'he' or any(ord(c) > 255 for c in text))
+    return FONTS[(fam, int(bold), int(ital))], (font_path(bold, ital) if use_arial else None), None
+
+
+def erase_stroke(page, pts, width, color):
+    """Penghapus kuas: huruf yang tersapu dihapus dari teks, lalu goresan bulat berwarna latar menutup tampilannya."""
+    rad = width / 2; keep = [pts[0]]
+    for q in pts[1:]:
+        if abs(q.x - keep[-1].x) + abs(q.y - keep[-1].y) >= max(0.5, width / 5): keep.append(q)
+    if keep[-1] != pts[-1]: keep.append(pts[-1])
+    hit = []
+    box = fitz.Rect(min(q.x for q in keep) - rad, min(q.y for q in keep) - rad, max(q.x for q in keep) + rad, max(q.y for q in keep) + rad)
+    for b in page.get_text('rawdict', clip=box)['blocks']:
+        if b.get('type') != 0: continue
+        for ln in b['lines']:
+            for sp in ln['spans']:
+                for ch in sp['chars']:
+                    bb = fitz.Rect(ch['bbox']); cx, cy = (bb.x0 + bb.x1) / 2, (bb.y0 + bb.y1) / 2
+                    if any((cx - q.x) ** 2 + (cy - q.y) ** 2 <= rad * rad for q in keep): hit.append(bb)
+    if hit:
+        for r in hit: page.add_redact_annot(r + (0.3, 0.3, -0.3, -0.3))
+        try: page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=getattr(fitz, 'PDF_REDACT_LINE_ART_NONE', 0))
+        except TypeError: page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+    sh = page.new_shape()
+    if len(keep) == 1: sh.draw_circle(keep[0], rad); sh.finish(fill=color, color=None, width=0)
+    else: sh.draw_polyline(keep); sh.finish(color=color, fill=None, width=width, lineCap=1, lineJoin=1, closePath=False)
+    sh.commit()
+
+
+def put_text(page, xy, text, size, color, font='helv', ttf=None, fbuf=None):
     kw = dict(fontsize=size, color=color, rotate=page.rotation)
-    if ttf: kw.update(fontname='ttf' + hashlib.md5(ttf.encode()).hexdigest()[:6], fontfile=ttf)  # font yang sama hanya disematkan sekali per dokumen
+    if fbuf: kw.update(fontname='fb' + hashlib.md5(fbuf[:2048]).hexdigest()[:6], fontbuffer=fbuf)
+    elif ttf: kw.update(fontname='ttf' + hashlib.md5(ttf.encode()).hexdigest()[:6], fontfile=ttf)  # font yang sama hanya disematkan sekali per dokumen
     elif UNI_FONT and any(ord(ch) > 255 for ch in text): kw.update(fontname='uni', fontfile=UNI_FONT)
     else: kw['fontname'] = font
     page.insert_text(xy, text, **kw)
@@ -96,9 +210,21 @@ def line_text(ln): return ''.join(s['text'] for s in ln['spans'])
 def edit_line(page, ln, sp, new_text):
     apply_redact(page, fitz.Rect(ln['bbox']) + (0.4, 0.4, -0.4, -0.4), False, fitz.PDF_REDACT_IMAGE_NONE)
     if new_text.strip():
-        fam, bold, ital = font_style(sp['font'], sp['flags'])
-        use_arial = UNI_FONT and (fam == 'he' or any(ord(c) > 255 for c in new_text))
-        put_text(page, ln['spans'][0]['origin'], new_text, sp['size'], rgb(sp['color']), FONTS[(fam, int(bold), int(ital))], font_path(bold, ital) if use_arial else None)
+        fname, ttf, fbuf = resolve_doc_font(page.parent, page, sp, new_text)   # font & warna mengikuti teks aslinya
+        put_text(page, ln['spans'][0]['origin'], new_text, sp['size'], rgb(sp['color']), fname or 'helv', ttf, fbuf)
+
+
+def nearest_span(page, pt, maxd=60):
+    """Span teks terdekat dari titik (untuk meniru gaya dokumen). None bila tidak ada teks dalam jarak maxd poin."""
+    best = None; bd = maxd
+    for b in page.get_text('dict')['blocks']:
+        if b.get('type') != 0: continue
+        for ln in b['lines']:
+            for sp in ln['spans']:
+                if not sp['text'].strip(): continue
+                r = fitz.Rect(sp['bbox']); d = max(r.x0 - pt.x, 0, pt.x - r.x1) + max(r.y0 - pt.y, 0, pt.y - r.y1)
+                if d < bd: bd, best = d, sp
+    return best
 
 
 def add_text(page, baseline_pt, text, size, color): put_text(page, baseline_pt, text, size, color)
@@ -162,12 +288,13 @@ def plan_extract(pages, mode, n, stem):
 
 def burn_objs(doc, objs):
     """Tulis objek overlay ({halaman: [obj]}) ke dalam PDF. Koordinat objek = poin pada tampilan halaman (sudah terotasi)."""
-    ttf = font_path(); asc = font_ascent(ttf) if ttf else 0.905
     for pno in sorted(objs):
         if not 0 <= pno < doc.page_count: continue
         page = doc[pno]; dm = page.derotation_matrix
         for o in objs[pno]:
             if o['type'] == 'text':
+                ttf = (sys_font_file(o.get('font'), o.get('bold'), o.get('ital')) if o.get('font') else None) or font_path(o.get('bold'), o.get('ital'))
+                asc = font_ascent(ttf) if ttf else 0.905
                 for i, line in enumerate(o['text'].split('\n')):
                     if line.strip(): put_text(page, fitz.Point(o['x'], o['y'] + (asc + i * LINE_H) * o['size']) * dm, line, o['size'], o['color'], 'helv', ttf)
             elif o['type'] == 'img':
@@ -384,7 +511,7 @@ class PagePreview(tk.Canvas):
         if not moving: self.z, self.cx, self.cy, self.alpha = self.tz, self.tcx, self.tcy, self.talpha
         if self.closing and self.alpha < 0.05: self._done(); return
         self.draw(Image.Resampling.BILINEAR if moving else Image.Resampling.LANCZOS)
-        if moving: self._aid = self.after(4, self._tick)
+        if moving: self._aid = self.after(max(1, 7 - int((time.perf_counter() - now) * 1000)), self._tick)
         elif self.hi is None and self._hid is None and self.tz > 1.01: self._hid = self.after(10, self.load_hi)
 
     def _done(self):
@@ -441,11 +568,11 @@ class PageArranger(ctk.CTkToplevel):
         self.apply_btn = T.pill(foot, 'Terapkan', self.apply, 'primary', height=42, width=120); self.apply_btn.pack(side='right')
         T.pill(foot, 'Batal', self.cancel, 'soft', height=42, width=96).pack(side='right', padx=8)
         self.summary = ctk.CTkLabel(foot, text='', font=T.font(12, 'bold'), text_color=T.MUTED); self.summary.pack(side='left')
-        self.area = area = tk.Frame(self, bg=T.SURFACE); area.pack(fill='both', expand=True, padx=22)
-        vs = ctk.CTkScrollbar(area, orientation='vertical', width=12, fg_color='transparent', button_color='#C4C4C4', button_hover_color='#9E9E9E'); vs.pack(side='right', fill='y', padx=(0, 2), pady=4)
-        self.cv = cv = tk.Canvas(area, bg=T.SURFACE, highlightthickness=0, yscrollincrement=24); cv.pack(side='left', fill='both', expand=True)
+        self.area = area = tk.Frame(self, bg=T.c(T.SURFACE)); area.pack(fill='both', expand=True, padx=22)
+        vs = ctk.CTkScrollbar(area, orientation='vertical', width=12, fg_color='transparent', button_color=T.SCROLL, button_hover_color=T.SCROLL_H); vs.pack(side='right', fill='y', padx=(0, 2), pady=4)
+        self.cv = cv = tk.Canvas(area, bg=T.c(T.SURFACE), highlightthickness=0, yscrollincrement=24); cv.pack(side='left', fill='both', expand=True)
         vs.configure(command=cv.yview); cv.configure(yscrollcommand=vs.set)
-        self.trash = tk.Canvas(area, width=72, height=88, bg=T.SURFACE, highlightthickness=0); self.trash.place(relx=1.0, rely=1.0, x=-26, y=-8, anchor='se')   # tempat sampah (di atas kanvas)
+        self.trash = tk.Canvas(area, width=72, height=88, bg=T.c(T.SURFACE), highlightthickness=0); self.trash.place(relx=1.0, rely=1.0, x=-26, y=-8, anchor='se')   # tempat sampah (di atas kanvas)
         cv.bind('<ButtonPress-1>', self.on_press); cv.bind('<B1-Motion>', self.on_move); cv.bind('<ButtonRelease-1>', self.on_release); cv.bind('<Configure>', self.on_cfg)
         cv.bind('<Button-3>', self.on_rclick); cv.bind('<Button-2>', self.on_rclick)
         cv.bind('<MouseWheel>', lambda e: cv.yview_scroll(int(-e.delta / 120), 'units'))
@@ -563,7 +690,7 @@ class PageArranger(ctk.CTkToplevel):
         for it in todo[:4]: self.load_thumb(it); keys.add(self.tkey(it))
         for it in self.items:
             if self.tkey(it) in keys: self.draw_tile(it)
-        self._pump_id = self.after(15, self.pump)
+        self._pump_id = self.after(8, self.pump)
 
     # ── tata letak & gambar ──
     def cell_pos(self, c): r, cc = divmod(c, self.cols); return (self.gx + cc * CELL_W, GRID_PAD + r * CELL_H)
@@ -600,7 +727,7 @@ class PageArranger(ctk.CTkToplevel):
         c = self.cv; u = it['u']; c.delete(f't{u}')
         if u not in self.pos or (self.drag and self.drag.get('on') and u in self.drag['uids']): return
         x, y = self.vis.get(u) or self.pos[u]; tg = ('tile', f't{u}'); sel = u in self.sel; k = it['k']; col = self.col_of(it)
-        if sel: c.create_rectangle(x, y, x + IW, y + IH, fill=T.SURFACE_H, outline=T.INK, width=2, tags=tg)
+        if sel: c.create_rectangle(x, y, x + IW, y + IH, fill=T.c(T.SURFACE_H), outline=T.c(T.INK), width=2, tags=tg)
         cx, cy = x + IW / 2, y + CY_OFF
         if k == 'blank': tw, th = self.blank_size(); ph = None
         else:
@@ -609,14 +736,14 @@ class PageArranger(ctk.CTkToplevel):
         if ph: c.create_image(cx, cy, image=ph, tags=tg)
         else:
             c.create_rectangle(x0, y0, x1, y1, fill='#FFFFFF', outline='', tags=tg)
-            c.create_text(cx, cy, text='Kosong' if k == 'blank' else '…', fill=T.MUTED, font=T.font(11 if k == 'blank' else 16), tags=tg)
+            c.create_text(cx, cy, text='Kosong' if k == 'blank' else '…', fill=T.c(T.MUTED), font=T.font(11 if k == 'blank' else 16), tags=tg)
         c.create_rectangle(x0, y0, x1, y1, outline=col, width=1 if k == 'cur' else 3, tags=tg)
         bx, by = x + IW - 14, y + 14
-        c.create_oval(bx - 11, by - 11, bx + 11, by + 11, fill='#FFFFFF', outline=T.LINE, width=1, tags=tg); c.create_text(bx, by, text='✕', fill=T.RED, font=T.font(10, 'bold'), tags=tg)
-        c.create_text(cx, y + 10 + THUMB_H + 15, text=str(self.num.get(u, '')), fill=T.INK, font=T.font(12, 'bold'), tags=tg)
+        c.create_oval(bx - 11, by - 11, bx + 11, by + 11, fill='#FFFFFF', outline=T.c(T.LINE), width=1, tags=tg); c.create_text(bx, by, text='✕', fill=T.RED, font=T.font(10, 'bold'), tags=tg)
+        c.create_text(cx, y + 10 + THUMB_H + 15, text=str(self.num.get(u, '')), fill=T.c(T.INK), font=T.font(12, 'bold'), tags=tg)
         nm = self.names.get(it.get('d'), 'PDF'); nm = nm if len(nm) <= 15 else nm[:14] + '…'
         sub = {'cur': f"Asli · hal. {it['i'] + 1}", 'ext': f"{nm} · hal. {it['i'] + 1}", 'blank': 'Halaman kosong'}[k]
-        c.create_text(cx, y + 10 + THUMB_H + 34, text=sub, fill=T.MUTED if k == 'cur' else col, font=T.font(10), tags=tg)
+        c.create_text(cx, y + 10 + THUMB_H + 34, text=sub, fill=T.c(T.MUTED) if k == 'cur' else col, font=T.font(10), tags=tg)
 
     def on_cfg(self, e):
         if e.width == self._cw: return
@@ -660,7 +787,7 @@ class PageArranger(ctk.CTkToplevel):
 
     # ── mesin animasi ──
     def _ensure_tick(self):
-        if not self._tick_id and self.winfo_exists(): self._tick_id = self.after(16, self._tick)
+        if not self._tick_id and self.winfo_exists(): self._tick_id = self.after(1, self._tick)
 
     def tween(self, u, fn, to, dur, delay=0.0):
         self.tw[u] = {'t0': time.perf_counter(), 'delay': delay, 'dur': dur, 'fn': fn, 'to': to}; self._ensure_tick()
@@ -710,7 +837,7 @@ class PageArranger(ctk.CTkToplevel):
         self.lid_to = 1.0 if (self.fly or self.hot) else 0.0
         if abs(self.lid - self.lid_to) > 0.01: self.lid += (self.lid_to - self.lid) * 0.35; self.draw_trash()
         elif self.lid != self.lid_to: self.lid = self.lid_to; self.draw_trash()
-        if self.busy_anim(): self._tick_id = self.after(16, self._tick)
+        if self.busy_anim(): self._tick_id = self.after(max(1, 9 - int((time.perf_counter() - now) * 1000)), self._tick)   # kejar ~60 fps; timer Windows kasar (15,6 ms) jadi jangan menunggu 16 ms penuh
 
     def transition(self, old_vis, flyers=None, spawn='drop', start=None):
         """Susun ulang dengan animasi: tile yang sudah ada meluncur dari posisi lama, tile baru muncul (jatuh / keluar dari sampah), tile yang dibuang terbang ke sampah."""
@@ -919,10 +1046,10 @@ class PageArranger(ctk.CTkToplevel):
 class PDFEditor(ctk.CTkFrame):
     OFF = 24
     TOOLS = [('edit', '✎', 'Edit teks'), ('text', 'T', 'Teks'), ('hl', '▮', 'Sorot'),
-             ('erase', '⌫', 'Hapus'), ('img', '▣', 'Gambar'), ('ink', '〰', 'Coret')]
+             ('erase', '⌫', 'Penghapus'), ('img', '▣', 'Gambar'), ('ink', '〰', 'Coret')]
     HINT = {'edit': 'Klik teks PDF untuk mengubahnya · klik objek yang Anda tambahkan untuk menggesernya.',
             'text': 'Klik posisi untuk menambah teks (bisa digeser setelahnya).',
-            'hl': 'Seret area teks yang ingin disorot.', 'erase': 'Seret area yang ingin dihapus / ditutup putih.',
+            'hl': 'Seret area teks yang ingin disorot.', 'erase': 'Seret seperti penghapus: hanya bagian yang tersapu kursor yang terhapus.',
             'img': 'Seret kotak untuk menaruh gambar / tanda tangan, atau klik sekali. Nanti bisa digeser dan diubah ukurannya.', 'ink': 'Tahan dan gambar bebas.'}
 
     def __init__(self, master, app=None):
@@ -931,8 +1058,9 @@ class PDFEditor(ctk.CTkFrame):
         self.undo = []; self.redo_st = []; self.dirty = False; self.drag = None; self.photo = None; self.img_path = None
         self.ox = self.OFF; self.ph = 0; self.tool_btns = {}
         self.tool = ctk.StringVar(value='edit'); self.size_var = ctk.StringVar(value='12'); self.color = (0, 0, 0)
+        self.font_family = None; self.bold = False; self.ital = False; self.auto_on = True; self.brush_var = ctk.StringVar(value='18'); self._pix = None; self.eyedrop = False
         self.page_var = ctk.StringVar(value='1')
-        self.hits = []; self.hit_i = -1; self._hit_cache = {}; self._search_gen = 0; self._search_state = {}; self._search_after = None; self.sbar_on = False; self.query_var = ctk.StringVar()
+        self.hits = []; self.hit_i = -1; self._hit_cache = {}; self._search_gen = 0; self._search_state = {}; self._search_after = None; self.sbar_on = True; self.query_var = ctk.StringVar()
         self.objs = {}; self.sel = None; self.uid = 0; self._photo_cache = {}; self._src_cache = {}; self._last_nudge = 0
         fams = set(tkfont.families(self.winfo_toplevel()))
         self.ui_family = next((f for f in ('Arial', 'Liberation Sans', 'DejaVu Sans', 'Helvetica') if f in fams), 'Helvetica')
@@ -940,7 +1068,7 @@ class PDFEditor(ctk.CTkFrame):
         top = self.winfo_toplevel()
         for key, fn in (('<Control-z>', self.do_undo), ('<Control-y>', self.do_redo), ('<Control-Z>', self.do_redo), ('<Control-s>', self.save), ('<Prior>', lambda: self.goto(self.pno - 1)), ('<Next>', lambda: self.goto(self.pno + 1))):
             top.bind(key, (lambda f: lambda e: f() if self.winfo_ismapped() and self.doc and not self._typing() else None)(fn), add='+')
-        self.canvas.bind('<Configure>', self.on_configure); self.canvas.bind('<Double-Button-1>', self.on_double)
+        self.canvas.bind('<Configure>', self.on_configure); self.canvas.bind('<Double-Button-1>', self.on_double); self.canvas.bind('<Motion>', self.on_hover); self.canvas.bind('<Leave>', lambda e: self.canvas.delete('brush'))
         for key, fn in (('<Delete>', self.delete_selected), ('<BackSpace>', self.delete_selected), ('<Escape>', lambda: self.select(None)),
                         ('<Left>', lambda: self.nudge(-1, 0)), ('<Right>', lambda: self.nudge(1, 0)), ('<Up>', lambda: self.nudge(0, -1)), ('<Down>', lambda: self.nudge(0, 1)),
                         ('<Shift-Left>', lambda: self.nudge(-10, 0)), ('<Shift-Right>', lambda: self.nudge(10, 0)), ('<Shift-Up>', lambda: self.nudge(0, -10)), ('<Shift-Down>', lambda: self.nudge(0, 10))):
@@ -962,50 +1090,24 @@ class PDFEditor(ctk.CTkFrame):
         T.pill(bar, 'Simpan', self.save, 'primary', height=38, width=92).pack(side='left', padx=6)
         T.pill(bar, '↶', self.do_undo, 'soft', height=38, width=42, size=15).pack(side='left', padx=(6, 2))
         T.pill(bar, '↷', self.do_redo, 'soft', height=38, width=42, size=15).pack(side='left', padx=(2, 6))
-        T.pill(bar, 'Cari', self.open_search, 'soft', height=38, width=62).pack(side='left', padx=6)
-
-        self.pages_btn = T.pill(bar, 'Halaman  ▾', self.page_menu, 'soft', height=38, width=118)
-        self.pages_btn.pack(side='right', padx=20)
-
-        zg = ctk.CTkFrame(bar, fg_color=T.SURFACE, corner_radius=19); zg.pack(side='left', padx=(14, 0))
-        T.pill(zg, '−', lambda: self.zoom_by(1 / 1.2), 'ghost', height=34, width=34, size=15).pack(side='left', padx=(12, 0), pady=2)
-        self.zoom_lbl = ctk.CTkLabel(zg, text='120%', width=48, font=T.font(12, 'bold'), text_color=T.INK); self.zoom_lbl.pack(side='left')
-        T.pill(zg, '+', lambda: self.zoom_by(1.2), 'ghost', height=34, width=34, size=15).pack(side='left')
-        T.pill(zg, 'Lebar', self.fit_width, 'ghost', height=34, width=58, size=11).pack(side='left', padx=(0, 12))
-
-        pg = ctk.CTkFrame(bar, fg_color=T.SURFACE, corner_radius=19); pg.pack(side='left', padx=(12, 0))
-        T.pill(pg, '‹', lambda: self.goto(self.pno - 1), 'ghost', height=34, width=34, size=15).pack(side='left', padx=(12, 0), pady=2)
-        e = ctk.CTkEntry(pg, textvariable=self.page_var, width=42, height=30, corner_radius=15, border_width=0, fg_color=T.BG, justify='center', font=T.font(12, 'bold'))
-        e.pack(side='left', padx=2)
-        e.bind('<Return>', self.on_page_entry)
-        self.count_lbl = ctk.CTkLabel(pg, text='/ 0', width=40, font=T.font(12), text_color=T.MUTED); self.count_lbl.pack(side='left')
-        T.pill(pg, '›', lambda: self.goto(self.pno + 1), 'ghost', height=34, width=34, size=15).pack(side='left', padx=(0, 12))
-
-        self.menu = tk.Menu(self, tearoff=0, bg=T.BG, fg=T.INK, activebackground=T.SURFACE, activeforeground=T.INK, bd=0, relief='flat', font=(T.FONT, 10))
-        for label, cmd in (('Cari teks…      Ctrl+F', self.open_search), (None, None), ('Putar 90°', self.rotate_page), ('Atur / susun halaman…', self.arrange_pages), ('Geser ke depan', lambda: self.move_page(-1)), ('Geser ke belakang', lambda: self.move_page(1)),
-                           (None, None), ('Tambah halaman kosong…', self.blank_page), ('Gabung PDF…', self.merge_pdf), ('Ekstrak / pisah halaman…', self.extract_pages), (None, None), ('Hapus halaman…', self.delete_page)):
-            if label is None: self.menu.add_separator()
-            else: self.menu.add_command(label=label, command=cmd)
-
-        ctk.CTkFrame(self, height=1, fg_color=T.LINE, corner_radius=0).pack(fill='x')
-
-        self.sbar = ctk.CTkFrame(self, fg_color=T.BG, corner_radius=0, height=54)
-        sg = ctk.CTkFrame(self.sbar, fg_color=T.SURFACE, corner_radius=22); sg.pack(side='left', padx=(20, 0), pady=7)
-        self.search_entry = ctk.CTkEntry(sg, textvariable=self.query_var, width=300, height=34, corner_radius=17, border_width=0, fg_color=T.BG, placeholder_text='Cari teks di PDF…', font=T.font(12))
-        self.search_entry.pack(side='left', padx=(12, 4), pady=2)
-        self.count_lbl2 = ctk.CTkLabel(sg, text='', width=104, font=T.font(12, 'bold'), text_color=T.MUTED); self.count_lbl2.pack(side='left')
+        T.pill(bar, '⟳  Putar', self.rotate_page, 'soft', height=38, width=92).pack(side='right', padx=(6, 20))
+        sg = ctk.CTkFrame(bar, fg_color=T.SURFACE, corner_radius=19); sg.pack(side='right', padx=6)   # pencarian: selalu tampil
+        ctk.CTkLabel(sg, text='Cari', font=T.font(12, 'bold'), text_color=T.MUTED).pack(side='left', padx=(14, 4))
+        self.search_entry = ctk.CTkEntry(sg, textvariable=self.query_var, width=170, height=34, corner_radius=17, border_width=0, fg_color=T.BG, font=T.font(12))
+        self.search_entry.pack(side='left', padx=(0, 4), pady=2)
+        self.count_lbl2 = ctk.CTkLabel(sg, text='', width=92, font=T.font(12, 'bold'), text_color=T.MUTED); self.count_lbl2.pack(side='left')
         T.pill(sg, '‹', lambda: self.search_next(-1), 'ghost', height=34, width=34, size=15).pack(side='left')
-        T.pill(sg, '›', lambda: self.search_next(1), 'ghost', height=34, width=34, size=15).pack(side='left', padx=(0, 12))
-        T.pill(self.sbar, '✕', self.close_search, 'ghost', height=34, width=34).pack(side='left', padx=8)
+        T.pill(sg, '›', lambda: self.search_next(1), 'ghost', height=34, width=34, size=15).pack(side='left', padx=(0, 10))
         self.search_entry.bind('<Return>', lambda e: self.search_next(1)); self.search_entry.bind('<Shift-Return>', lambda e: self.search_next(-1)); self.search_entry.bind('<Escape>', lambda e: self.close_search())
         self.query_var.trace_add('write', self._query_changed)
+        ctk.CTkFrame(self, height=1, fg_color=T.LINE, corner_radius=0).pack(fill='x')
 
-        self.area = area = tk.Frame(self, bg=T.SURFACE); area.pack(fill='both', expand=True)
-        vs = ctk.CTkScrollbar(area, orientation='vertical', width=12, fg_color='transparent', button_color='#C4C4C4', button_hover_color='#9E9E9E')
+        self.area = area = tk.Frame(self, bg=T.c(T.SURFACE)); area.pack(fill='both', expand=True)
+        vs = ctk.CTkScrollbar(area, orientation='vertical', width=12, fg_color='transparent', button_color=T.SCROLL, button_hover_color=T.SCROLL_H)
         vs.pack(side='right', fill='y', padx=(0, 2), pady=4)
-        main = tk.Frame(area, bg=T.SURFACE); main.pack(side='left', fill='both', expand=True)
-        self.strip = tk.Frame(main, bg=T.SURFACE)  # strip bawah: hint + dock alat
-        self.canvas = tk.Canvas(main, bg=T.SURFACE, highlightthickness=0)
+        self.main = main = tk.Frame(area, bg=T.c(T.SURFACE)); main.pack(side='left', fill='both', expand=True)
+        self.strip = tk.Frame(main, bg=T.c(T.SURFACE))  # strip bawah: hint + dock alat
+        self.canvas = tk.Canvas(main, bg=T.c(T.SURFACE), highlightthickness=0)
         vs.configure(command=self.canvas.yview); self.canvas.configure(yscrollcommand=vs.set)
         self.canvas.pack(fill='both', expand=True)
         self.canvas.bind('<ButtonPress-1>', self.on_press); self.canvas.bind('<B1-Motion>', self.on_move); self.canvas.bind('<ButtonRelease-1>', self.on_release)
@@ -1015,22 +1117,58 @@ class PDFEditor(ctk.CTkFrame):
         self.canvas.bind('<Button-4>', lambda e: self.canvas.yview_scroll(-1, 'units')); self.canvas.bind('<Button-5>', lambda e: self.canvas.yview_scroll(1, 'units'))
         self.empty_btn = T.pill(self.canvas, 'Pilih file PDF', self.ask_open, 'primary', height=48, width=170, size=13)
 
-        self.hint = ctk.CTkLabel(self.strip, text='', height=20, font=T.font(11, 'bold'), text_color=T.MUTED, fg_color='transparent'); self.hint.pack(pady=(8, 6))
-        self.hs = ctk.CTkScrollbar(self.strip, orientation='horizontal', height=12, fg_color='transparent', button_color='#C4C4C4', button_hover_color='#9E9E9E', command=self.canvas.xview)
+        self.hrow = tk.Frame(self.strip, bg=T.c(T.SURFACE)); self.hrow.pack(fill='x', padx=18, pady=(8, 6))
+        self.hint = ctk.CTkLabel(self.hrow, text='', height=20, font=T.font(11, 'bold'), text_color=T.MUTED, fg_color='transparent', anchor='w', justify='left', wraplength=440); self.hint.pack(side='left')
+        self.hs = ctk.CTkScrollbar(self.strip, orientation='horizontal', height=12, fg_color='transparent', button_color=T.SCROLL, button_hover_color=T.SCROLL_H, command=self.canvas.xview)
         self.canvas.configure(xscrollcommand=self.hs.set); self.hbar_on = False
         self.dock = ctk.CTkFrame(self.strip, fg_color=T.BG, corner_radius=32, border_width=1, border_color=T.LINE); self.dock.pack(pady=(0, 14))
         inner = ctk.CTkFrame(self.dock, fg_color='transparent'); inner.pack(padx=16, pady=8)
+        trow = ctk.CTkFrame(inner, fg_color='transparent'); trow.pack(side='top')
         for key, icon, label in self.TOOLS:
-            b = ctk.CTkButton(inner, text=f'{icon}  {label}', width=92, height=40, corner_radius=20, font=T.font(12, 'bold'), command=lambda k=key: self.select_tool(k))
+            b = ctk.CTkButton(trow, text=f'{icon}  {label}', width=92, height=40, corner_radius=20, font=T.font(12, 'bold'), command=lambda k=key: self.select_tool(k))
             b.pack(side='left', padx=2); self.tool_btns[key] = b
         self.opts = ctk.CTkFrame(inner, fg_color='transparent')
-        ctk.CTkFrame(self.opts, width=1, height=26, fg_color=T.LINE).pack(side='left', padx=10)
+        self.font_wrap = ctk.CTkFrame(self.opts, fg_color='transparent')
+        self.auto_btn = T.pill(self.font_wrap, 'Ikuti dokumen', self.toggle_auto, 'soft', height=32, width=112, size=11); self.auto_btn.pack(side='left', padx=(0, 4))
+        self.font_btn = T.pill(self.font_wrap, 'Arial', self.choose_font, 'soft', height=32, width=130, size=11); self.font_btn.pack(side='left', padx=2)
+        self.b_btn = T.pill(self.font_wrap, 'B', self.toggle_bold, 'soft', height=32, width=32, size=12); self.b_btn.pack(side='left', padx=2)
+        self.i_btn = T.pill(self.font_wrap, 'I', self.toggle_ital, 'soft', height=32, width=32, size=12); self.i_btn.pack(side='left', padx=(2, 4))
         self.size_wrap = ctk.CTkFrame(self.opts, fg_color='transparent')
         ctk.CTkLabel(self.size_wrap, text='Ukuran', font=T.font(11), text_color=T.MUTED).pack(side='left')
         self.size_entry = ctk.CTkEntry(self.size_wrap, textvariable=self.size_var, width=52, height=32, corner_radius=16, border_width=0, fg_color=T.SURFACE, justify='center')
         self.size_entry.pack(side='left', padx=6); self.size_entry.bind('<Return>', self.apply_style)
-        self.color_btn = ctk.CTkButton(self.opts, text='', width=32, height=32, corner_radius=16, fg_color='#000000', hover=False, border_width=2, border_color=T.LINE, command=self.pick_color)
+        self.brush_wrap = ctk.CTkFrame(self.opts, fg_color='transparent')
+        ctk.CTkLabel(self.brush_wrap, text='Kuas', font=T.font(11), text_color=T.MUTED).pack(side='left')
+        be = ctk.CTkEntry(self.brush_wrap, textvariable=self.brush_var, width=52, height=32, corner_radius=16, border_width=0, fg_color=T.SURFACE, justify='center'); be.pack(side='left', padx=6)
+        self.color_wrap = ctk.CTkFrame(self.opts, fg_color='transparent')
+        self.color_btn = ctk.CTkButton(self.color_wrap, text='', width=32, height=32, corner_radius=16, fg_color='#000000', hover=False, border_width=2, border_color=T.LINE, command=self.pick_color)
         self.color_btn.pack(side='left', padx=4)
+        self.pipet_btn = T.pill(self.color_wrap, 'Pipet', self.start_eyedrop, 'soft', height=32, width=64, size=11); self.pipet_btn.pack(side='left', padx=2)
+
+        # zoom + halaman: melayang di kanan bawah
+        self.hud = ctk.CTkFrame(self.hrow, fg_color=T.BG, bg_color=T.SURFACE, corner_radius=22, border_width=1, border_color=T.LINE)
+        T.pill(self.hud, '−', lambda: self.zoom_by(1 / 1.2), 'ghost', height=34, width=32, size=15).pack(side='left', padx=(10, 0), pady=4)
+        self.zoom_lbl = ctk.CTkLabel(self.hud, text='120%', width=46, font=T.font(12, 'bold'), text_color=T.INK); self.zoom_lbl.pack(side='left')
+        T.pill(self.hud, '+', lambda: self.zoom_by(1.2), 'ghost', height=34, width=32, size=15).pack(side='left')
+        T.pill(self.hud, 'Lebar', self.fit_width, 'ghost', height=34, width=54, size=11).pack(side='left', padx=(0, 4))
+        ctk.CTkFrame(self.hud, width=1, height=22, fg_color=T.LINE).pack(side='left', padx=4)
+        T.pill(self.hud, '‹', lambda: self.goto(self.pno - 1), 'ghost', height=34, width=32, size=15).pack(side='left')
+        e = ctk.CTkEntry(self.hud, textvariable=self.page_var, width=40, height=30, corner_radius=15, border_width=0, fg_color=T.BG, justify='center', font=T.font(12, 'bold')); e.pack(side='left', padx=2)
+        e.bind('<Return>', self.on_page_entry)
+        self.count_lbl = ctk.CTkLabel(self.hud, text='/ 0', width=38, font=T.font(12), text_color=T.MUTED); self.count_lbl.pack(side='left')
+        T.pill(self.hud, '›', lambda: self.goto(self.pno + 1), 'ghost', height=34, width=32, size=15).pack(side='left', padx=(0, 10))
+
+    def menu_items(self):
+        return [('Putar halaman 90°', self.rotate_page), ('Atur / susun halaman…', self.arrange_pages), ('Geser ke depan', lambda: self.move_page(-1)), ('Geser ke belakang', lambda: self.move_page(1)),
+                (None, None), ('Tambah halaman kosong…', self.blank_page), ('Gabung PDF…', self.merge_pdf), ('Ekstrak / pisah halaman…', self.extract_pages), (None, None), ('Hapus halaman…', self.delete_page)]
+
+    def retheme(self):
+        """Terapkan mode terang/gelap ke widget tk biasa (widget CustomTkinter berganti sendiri)."""
+        sf = T.c(T.SURFACE)
+        for w in (self.area, self.main, self.strip, self.hrow, self.canvas): w.configure(bg=sf)
+        self.refresh_tools()
+        if self.doc: self.render()
+        else: self.show_empty()
 
     def _show_dock(self, on):
         if on: self.strip.pack(side='bottom', fill='x', before=self.canvas)
@@ -1043,20 +1181,21 @@ class PDFEditor(ctk.CTkFrame):
         cur = self.tool.get(); so = self.sel_obj(); txt_sel = bool(so and so['type'] == 'text')
         for k, b in self.tool_btns.items():
             on = k == cur
-            b.configure(fg_color=T.INK if on else 'transparent', hover_color=T.INK if on else T.SURFACE, text_color='#FFFFFF' if on else T.INK)
-        self.opts.pack_forget(); self.size_wrap.pack_forget()
-        if cur in ('text', 'ink') or txt_sel:
-            self.opts.pack(side='left')
-            if cur == 'text' or txt_sel: self.size_wrap.pack(side='left', before=self.color_btn)
+            b.configure(fg_color=T.INK if on else 'transparent', hover_color=T.INK if on else T.SURFACE, text_color=T.ONINK if on else T.INK)
+        for w in (self.opts, self.font_wrap, self.size_wrap, self.brush_wrap, self.color_wrap): w.pack_forget()
+        if cur in ('text', 'ink', 'erase') or txt_sel:
+            self.opts.pack(side='top', pady=(8, 0))
+            if cur == 'text' or txt_sel:
+                self.font_wrap.pack(side='left'); self.size_wrap.pack(side='left'); self.color_wrap.pack(side='left')
+                fam = (so.get('font') if txt_sel else self.font_family) or 'Arial'; bold = so.get('bold') if txt_sel else self.bold; ital = so.get('ital') if txt_sel else self.ital
+                self.font_btn.configure(text=fam if len(fam) < 15 else fam[:14] + '…')
+                self.auto_btn.configure(fg_color=T.RED if self.auto_on and not txt_sel else T.SURFACE, text_color='#FFFFFF' if self.auto_on and not txt_sel else T.INK)
+                for b, on in ((self.b_btn, bold), (self.i_btn, ital)): b.configure(fg_color=T.INK if on else T.SURFACE, text_color=T.ONINK if on else T.INK)
+            elif cur == 'ink': self.color_wrap.pack(side='left')
+            else: self.brush_wrap.pack(side='left')
 
     def select_tool(self, key):
         self.tool.set(key); self.on_tool()
-
-    def page_menu(self):
-        if not self.doc: return
-        b = self.pages_btn
-        try: self.menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + 4)
-        finally: self.menu.grab_release()
 
     def on_page_entry(self, _e=None):
         try: self.goto(int(self.page_var.get() or 1) - 1)
@@ -1093,7 +1232,7 @@ class PDFEditor(ctk.CTkFrame):
         except Exception as e:
             messagebox.showerror('Gagal membuka PDF', str(e), parent=self); return False
         self.doc, self.path, self.pno, self.undo, self.redo_st, self.dirty = doc, path, 0, [], [], False; self.objs = {}; self.sel = None; self.hits = []; self.hit_i = -1
-        self.set_title(Path(path).name); self._show_dock(True); self.refresh_tools(); self.update_idletasks(); self.fit_width()
+        self.set_title(Path(path).name); self._show_dock(True); self.hud.pack(side='right'); self.refresh_tools(); self.update_idletasks(); self.fit_width()
         self.set_status(self.HINT[self.tool.get()])
         if self.sbar_on: self.run_search()
         return True
@@ -1131,9 +1270,9 @@ class PDFEditor(ctk.CTkFrame):
 
     def show_empty(self):
         if self.doc: return
-        c = self.canvas; c.delete('all'); w, h = c.winfo_width(), c.winfo_height()
-        c.create_text(w / 2, h / 2 - 54, text='Buka PDF untuk mulai mengedit', fill=T.INK, font=T.font(24, 'bold'))
-        c.create_text(w / 2, h / 2 - 16, text='Seret & lepas file PDF ke sini, atau pilih dari komputer.', fill=T.MUTED, font=T.font(12))
+        c = self.canvas; c.delete('all'); w, h = c.winfo_width(), c.winfo_height(); self.hud.pack_forget()
+        c.create_text(w / 2, h / 2 - 54, text='Buka PDF untuk mulai mengedit', fill=T.c(T.INK), font=T.font(24, 'bold'))
+        c.create_text(w / 2, h / 2 - 16, text='Seret & lepas file PDF ke sini, atau pilih dari komputer.', fill=T.c(T.MUTED), font=T.font(12))
         c.create_window(w / 2, h / 2 + 40, window=self.empty_btn)
 
     # ── Render & navigasi ──
@@ -1141,17 +1280,17 @@ class PDFEditor(ctk.CTkFrame):
         if not self.doc: return
         page = self.doc[self.pno]
         pix = page.get_pixmap(matrix=fitz.Matrix(self.zoom, self.zoom), alpha=False)
-        self.photo = ImageTk.PhotoImage(Image.frombytes('RGB', (pix.width, pix.height), pix.samples))
+        self.photo = ImageTk.PhotoImage(Image.frombytes('RGB', (pix.width, pix.height), pix.samples)); self._pix = pix
         cw = self.canvas.winfo_width(); o = self.OFF; self.ph = pix.height
         self.ox = x = max(o, (cw - pix.width) // 2); self.canvas.delete('all')
-        self.canvas.create_rectangle(x + 2, o + 3, x + pix.width + 4, o + pix.height + 5, fill='#DADADA', outline='', tags='page')
+        self.canvas.create_rectangle(x + 2, o + 3, x + pix.width + 4, o + pix.height + 5, fill=T.c(('#DADADA', '#0B0B0B')), outline='', tags='page')
         self.canvas.create_image(x, o, anchor='nw', image=self.photo, tags='page')
         self.canvas.configure(scrollregion=(0, 0, max(cw, pix.width + 2 * x), pix.height + 2 * o))
         self.page_var.set(str(self.pno + 1)); self.count_lbl.configure(text=f'/ {self.doc.page_count}'); self.zoom_lbl.configure(text=f'{round(self.zoom * 100)}%'); self.update_hbar(); self.draw_hits(); self.draw_objs()
 
     def update_hbar(self):
         need = bool(self.doc and self.photo and self.photo.width() + 2 * self.OFF > self.canvas.winfo_width() + 2)
-        if need and not self.hbar_on: self.hs.pack(fill='x', padx=16, before=self.hint); self.hbar_on = True
+        if need and not self.hbar_on: self.hs.pack(fill='x', padx=16, before=self.hrow); self.hbar_on = True
         elif not need and self.hbar_on: self.hs.pack_forget(); self.hbar_on = False
 
     def recenter(self):
@@ -1181,11 +1320,78 @@ class PDFEditor(ctk.CTkFrame):
             else: self.tool.set('edit'); self.set_status(self.HINT['edit'])
         self.refresh_tools()
 
+    def set_color(self, rgbf):
+        self.color = tuple(rgbf); self.color_btn.configure(fg_color=self.hexcolor(self.color)); o = self.sel_obj()
+        if o and o['type'] == 'text': self.push_undo(False); o['color'] = self.color; self.dirty = True; self.draw_objs()
+
     def pick_color(self):
-        c = colorchooser.askcolor(parent=self, title='Pilih warna')
-        if c and c[0]:
-            self.color = tuple(v / 255 for v in c[0]); self.color_btn.configure(fg_color=c[1]); o = self.sel_obj()
-            if o and o['type'] == 'text': self.push_undo(False); o['color'] = self.color; self.dirty = True; self.draw_objs()
+        c = colorchooser.askcolor(parent=self, title='Pilih warna', color=self.hexcolor(self.color))
+        if c and c[0]: self.set_color(tuple(v / 255 for v in c[0]))
+
+    def start_eyedrop(self):
+        if not self.doc: return
+        self.eyedrop = True; self.canvas.configure(cursor='crosshair'); self.set_status('Klik warna di halaman untuk menyamakan (teks PDF memakai warna aslinya).')
+
+    def eyedrop_at(self, cx, cy, x, y):
+        self.eyedrop = False; self.canvas.configure(cursor='')
+        try:
+            page = self.doc[self.pno]; sp = nearest_span(page, self.pt(x, y), 2)
+            if sp: col = rgb(sp['color'])
+            else:
+                px, py = int(cx - self.ox), int(cy - self.OFF); pix = self._pix; cnt = {}
+                for dx in range(-3, 4):
+                    for dy in range(-3, 4):
+                        qx, qy = px + dx, py + dy
+                        if 0 <= qx < pix.width and 0 <= qy < pix.height: cnt[tuple(pix.pixel(qx, qy))] = cnt.get(tuple(pix.pixel(qx, qy)), 0) + 1
+                bgc = max(cnt, key=cnt.get); col_i = max(cnt, key=lambda k: sum(abs(a - b) for a, b in zip(k, bgc))) if len(cnt) > 1 else bgc   # warna paling beda dari latar = warna tinta
+                col = tuple(v / 255 for v in col_i[:3])
+            self.set_color(col); self.set_status('Warna diambil.')
+        except Exception: self.set_status('Gagal mengambil warna di titik itu.')
+
+    def toggle_auto(self):
+        self.auto_on = not self.auto_on; self.refresh_tools()
+        self.set_status('Teks baru akan meniru font, ukuran & warna teks terdekat di dokumen.' if self.auto_on else 'Teks baru memakai font, ukuran & warna pilihan Anda.')
+
+    def _style_change(self, **kw):
+        o = self.sel_obj()
+        if o and o['type'] == 'text': self.push_undo(False); o.update(kw); self.dirty = True; self.draw_objs()
+        else:
+            for k, v in kw.items(): setattr(self, {'font': 'font_family', 'bold': 'bold', 'ital': 'ital'}[k], v)
+            self.auto_on = False
+        self.refresh_tools()
+
+    def toggle_bold(self):
+        o = self.sel_obj(); cur = o.get('bold') if o and o['type'] == 'text' else self.bold; self._style_change(bold=not cur)
+
+    def toggle_ital(self):
+        o = self.sel_obj(); cur = o.get('ital') if o and o['type'] == 'text' else self.ital; self._style_change(ital=not cur)
+
+    def choose_font(self):
+        """Dialog pilih font: daftar font terpasang + pencarian + pratinjau."""
+        fams = sorted(system_fonts(), key=str.lower)
+        if not fams: messagebox.showinfo('Font', 'Tidak ada font TrueType yang ditemukan di komputer ini.', parent=self); return
+        dlg = ctk.CTkToplevel(self); dlg.title('Pilih font'); dlg.geometry('420x520'); dlg.configure(fg_color=T.BG); dlg.transient(self.winfo_toplevel()); T.set_icon(dlg)
+        q = ctk.StringVar(); ent = ctk.CTkEntry(dlg, textvariable=q, placeholder_text='Cari font…', height=36, corner_radius=18, border_width=0, fg_color=T.SURFACE); ent.pack(fill='x', padx=20, pady=(18, 8))
+        box = tk.Listbox(dlg, activestyle='none', bd=0, highlightthickness=0, bg=T.c(T.SURFACE), fg=T.c(T.INK), selectbackground=T.RED, selectforeground='#FFFFFF', font=(T.FONT, 12)); box.pack(fill='both', expand=True, padx=20)
+        prev = ctk.CTkLabel(dlg, text='Contoh teks AaBb 123', height=54, text_color=T.INK, fg_color=T.SURFACE, corner_radius=14); prev.pack(fill='x', padx=20, pady=10)
+        shown = []
+        def fill(*_):
+            t = q.get().lower().strip(); shown[:] = [f for f in fams if t in f.lower()]; box.delete(0, 'end')
+            for f in shown: box.insert('end', f)
+        def show(_e=None):
+            sel = box.curselection()
+            if sel:
+                try: prev.configure(font=(shown[sel[0]], 20))
+                except Exception: pass
+        def ok(_e=None):
+            sel = box.curselection()
+            if sel: dlg.destroy(); self._style_change(font=shown[sel[0]])
+        q.trace_add('write', fill); fill(); box.bind('<<ListboxSelect>>', show); box.bind('<Double-Button-1>', ok)
+        cur = (self.sel_obj() or {}).get('font') or self.font_family
+        if cur in shown: box.selection_set(shown.index(cur)); box.see(shown.index(cur)); show()
+        row = ctk.CTkFrame(dlg, fg_color='transparent'); row.pack(fill='x', padx=20, pady=(0, 16))
+        T.pill(row, 'Pakai', ok, 'primary', height=38, width=90).pack(side='right'); T.pill(row, 'Batal', dlg.destroy, 'soft', height=38, width=84).pack(side='right', padx=8)
+        dlg.bind('<Escape>', lambda e: dlg.destroy()); dlg.after(120, lambda: (dlg.grab_set(), ent.focus_set()))
 
     def size(self):
         try: return max(4.0, min(200.0, float(self.size_var.get().replace(',', '.'))))
@@ -1195,7 +1401,7 @@ class PDFEditor(ctk.CTkFrame):
     def push_undo(self, with_doc):
         self.redo_st = []
         self.undo.append((self.doc.tobytes() if with_doc else None, copy.deepcopy(self.objs)))
-        while len(self.undo) > 15 or (len(self.undo) > 1 and sum(len(u[0] or b'') for u in self.undo) > 300 * 1024 * 1024): self.undo.pop(0)  # batasi memori untuk PDF besar
+        while len(self.undo) > 10 or (len(self.undo) > 1 and sum(len(u[0] or b'') for u in self.undo) > 120 * 1024 * 1024): self.undo.pop(0)  # batasi memori untuk PDF besar
 
     def restore(self, entry):
         data, objs = entry
@@ -1330,12 +1536,11 @@ class PDFEditor(ctk.CTkFrame):
     # ── Pencarian teks (Ctrl+F) ──
     def open_search(self):
         if not self.doc: return
-        if not self.sbar_on: self.sbar.pack(fill='x', before=self.area); self.sbar_on = True
         self.search_entry.focus_set(); self.search_entry.select_range(0, 'end')
         if self.query_var.get().strip() and not self.hits: self.run_search()
 
     def close_search(self):
-        if self.sbar_on: self.sbar.pack_forget(); self.sbar_on = False
+        self.query_var.set('')
         self._search_gen += 1; self.hits = []; self.hit_i = -1; self.draw_hits(); self.canvas.focus_set()
 
     def _query_changed(self, *_):
@@ -1425,7 +1630,7 @@ class PDFEditor(ctk.CTkFrame):
         summary = ctk.CTkLabel(dlg, text='', font=T.font(12), text_color=T.MUTED, anchor='w', justify='left', wraplength=490)
         def refresh(*_):
             for k, b in btns.items():
-                on = mode.get() == k; b.configure(fg_color=T.INK if on else T.SURFACE, hover_color=T.INK if on else T.SURFACE_H, text_color='#FFFFFF' if on else T.INK)
+                on = mode.get() == k; b.configure(fg_color=T.INK if on else T.SURFACE, hover_color=T.INK if on else T.SURFACE_H, text_color=T.ONINK if on else T.INK)
             nrow.pack_forget()
             if mode.get() == 'bagi': nrow.pack(anchor='w', padx=24, pady=(10, 0), before=summary)
             try:
@@ -1521,7 +1726,7 @@ class PDFEditor(ctk.CTkFrame):
         for o in self.objs.get(self.pno, []):
             tags = ('obj', f"o{o['uid']}", 'page')
             if o['type'] == 'text':
-                fnt = (self.ui_family, -max(1, round(o['size'] * z))); col = self.hexcolor(o['color'])
+                fnt = (o.get('font') or self.ui_family, -max(1, round(o['size'] * z))) + tuple(w for w, on in (('bold', o.get('bold')), ('italic', o.get('ital'))) if on); col = self.hexcolor(o['color'])
                 for i, line in enumerate(o['text'].split('\n')):
                     c.create_text(ox + o['x'] * z, oy + (o['y'] + i * LINE_H * o['size']) * z, text=line or ' ', anchor='nw', font=fnt, fill=col, tags=tags)
             else:
@@ -1584,7 +1789,14 @@ class PDFEditor(ctk.CTkFrame):
         text = self.ask_text('Tambah teks')
         if not text or not text.strip(): return
         self.push_undo(False)
-        o = {'uid': self.new_uid(), 'type': 'text', 'x': x / self.zoom, 'y': y / self.zoom, 'text': text, 'size': self.size(), 'color': self.color}
+        o = {'uid': self.new_uid(), 'type': 'text', 'x': x / self.zoom, 'y': y / self.zoom, 'text': text, 'size': self.size(), 'color': self.color, 'font': self.font_family, 'bold': self.bold, 'ital': self.ital}
+        if self.auto_on:   # tiru gaya teks terdekat di dokumen
+            try:
+                sp = nearest_span(self.doc[self.pno], self.pt(x, y))
+                if sp:
+                    fam, b, i = font_style(sp['font'], sp['flags']); f = match_family(sp['font']) or (None if os.name == 'nt' else None)
+                    o.update(size=round(sp['size'], 1), color=rgb(sp['color']), font=f, bold=b, ital=i)
+            except Exception: pass
         self.objs.setdefault(self.pno, []).append(o); self.dirty = True; self.draw_objs(); self.select(o)
 
     def act_image(self, x0, y0, x1, y1, moved):
@@ -1607,9 +1819,20 @@ class PDFEditor(ctk.CTkFrame):
 
     def pt(self, x, y): return fitz.Point(x / self.zoom, y / self.zoom) * self.doc[self.pno].derotation_matrix
 
+    def brush(self):
+        try: return max(2.0, min(200.0, float(self.brush_var.get().replace(',', '.'))))
+        except ValueError: return 18.0
+
+    def on_hover(self, e):
+        c = self.canvas; c.delete('brush')
+        if self.doc and self.tool.get() == 'erase' and not self.eyedrop:
+            r = self.brush() * self.zoom / 2; cx, cy = c.canvasx(e.x), c.canvasy(e.y)
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=T.RED, width=2, tags='brush')
+
     def on_press(self, e):
         if not self.doc: return
         x, y = self.cpos(e); cx, cy = self.canvas.canvasx(e.x), self.canvas.canvasy(e.y); t = self.tool.get()
+        if self.eyedrop: self.eyedrop_at(cx, cy, x, y); return
         so = self.sel_obj()
         if so and self.hit_handle(cx, cy):
             bb = self.canvas.bbox(f"o{so['uid']}") or (cx - 1, cy, cx, cy)
@@ -1640,7 +1863,11 @@ class PDFEditor(ctk.CTkFrame):
         if t == 'ink':
             px, py = d['pts'][-1]; hx = self.hexcolor(self.color)
             self.canvas.create_line(px + ox, py + oy, x + ox, y + oy, fill=hx, width=2, tags='tmp'); d['pts'].append((x, y))
-        elif t in ('hl', 'erase', 'img'):
+        elif t == 'erase':
+            px, py = d['pts'][-1]; d['pts'].append((x, y)); r = self.brush() * z
+            self.canvas.create_line(px + ox, py + oy, x + ox, y + oy, fill=T.c(('#F7B3BD', '#7A2C36')), width=r, capstyle='round', tags='tmp')
+            self.canvas.delete('brush'); self.canvas.create_oval(x + ox - r / 2, y + oy - r / 2, x + ox + r / 2, y + oy + r / 2, outline=T.RED, width=2, tags='brush')
+        elif t in ('hl', 'img'):
             self.canvas.delete('tmp'); self.canvas.create_rectangle(d['x0'] + ox, d['y0'] + oy, x + ox, y + oy, outline=T.RED, width=2, dash=(4, 3), tags='tmp')
 
     def on_release(self, e):
@@ -1654,10 +1881,14 @@ class PDFEditor(ctk.CTkFrame):
         if t == 'edit' and not moved: self.act_edit(page, self.pt(x, y))
         elif t == 'text' and not moved: self.act_text(x, y)
         elif t == 'img': self.act_image(d['x0'], d['y0'], x, y, moved)
-        elif t in ('hl', 'erase') and moved:
+        elif t == 'hl' and moved:
             r = fitz.Rect(self.pt(d['x0'], d['y0']), self.pt(x, y)).normalize()
-            if t == 'hl': self.mutate(lambda: highlight(page, r), 'Teks disorot.')
-            else: self.mutate(lambda: erase_area(page, r), 'Area dihapus.')
+            self.mutate(lambda: highlight(page, r), 'Teks disorot.')
+        elif t == 'erase':
+            pts = [self.pt(px, py) for px, py in d['pts']]; wd = self.brush() / 1.0
+            try: pc = self._pix.pixel(max(0, min(self._pix.width - 1, int(d['x0']))), max(0, min(self._pix.height - 1, int(d['y0']))))
+            except Exception: pc = (255, 255, 255)
+            col = tuple(v / 255 for v in pc[:3]); self.mutate(lambda: erase_stroke(page, pts, wd, col), 'Dihapus.')
         elif t == 'ink' and len(d['pts']) > 2:
             pts = [self.pt(px, py) for px, py in d['pts']]; col = self.color; self.mutate(lambda: add_ink(page, pts, col), 'Coretan ditambahkan.')
 

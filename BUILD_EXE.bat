@@ -6,7 +6,7 @@ echo.
 py -m pip install --upgrade pip
 py -m pip install -r requirements.txt pyinstaller
 if errorlevel 1 goto fail
-py -m PyInstaller --noconfirm --clean --windowed --name DocumentImageCompressor --icon Kompresor.ico --add-data "Kompresor.ico;." --add-data "logo_push.png;." --collect-all customtkinter --collect-all pymupdf --collect-all tkinterdnd2 --hidden-import pdf_editor --hidden-import theme Document_Image_Compressor.pyw
+py -m PyInstaller --noconfirm --clean --windowed --name DocumentImageCompressor --icon Kompresor.ico --add-data "Kompresor.ico;." --add-data "logo_push.png;." --collect-all customtkinter --collect-all pymupdf --collect-all tkinterdnd2 --exclude-module numpy --exclude-module scipy --exclude-module pandas --exclude-module matplotlib --exclude-module tensorflow --exclude-module torch --exclude-module onnxruntime --exclude-module IPython --exclude-module pytest --exclude-module unittest --exclude-module pydoc --exclude-module sqlite3 --exclude-module lib2to3 --hidden-import pdf_editor --hidden-import theme Document_Image_Compressor.pyw
 if errorlevel 1 goto fail
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\DocumentImageCompressor' -DestinationPath 'dist\DocumentImageCompressor_portable.zip' -Force"
 echo.

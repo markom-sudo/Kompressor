@@ -12,7 +12,7 @@ Aplikasi desktop Windows untuk **memperkecil ukuran dokumen** (XLSX, XLSM, DOCX,
 
 ## Fitur
 **Kompres**
-- Seret satu atau banyak file (atau satu folder); pilih Ringan / Seimbang / Maksimal, atau **Target** ukuran (MB).
+- Seret satu atau banyak file (atau satu folder); pilih Meh / Hihu / Josjis, atau **Karepe dewe** (target ukuran (MB).
 - Perkiraan ukuran hasil ditampilkan sebelum memproses; ada tombol **Batal**; konfirmasi sebelum menimpa file.
 - PDF dikompres berdasarkan **DPI** (gambar JPEG dan PNG, transparansi tetap utuh).
 
@@ -23,7 +23,7 @@ Aplikasi desktop Windows untuk **memperkecil ukuran dokumen** (XLSX, XLSM, DOCX,
 **Gabung PDF**
 - Seret 2+ PDF ke jendela → *Gabung?* / *Eh salah*; setelah digabung ditampilkan ukuran akhir dan tawaran kompres (*Gas?* / *Gak perlu!*).
 - Seret PDF ke Editor yang belum disimpan → *Jadi disimpan gak?* / *Mo gabung?* / *Buang aja*.
-- Menu klik kanan Explorer **Gabung PDF lalu kompres** (pasang lewat tombol *Menu klik kanan*).
+- Menu klik kanan Explorer **Gabung PDF lalu kompres** (pasang lewat menu ⚙ di kanan atas).
 - Dialog susun halaman: klik kanan = perbesar (zoom scroll halus, geser, Esc untuk keluar).
 
 ## Menjalankan dari kode sumber
